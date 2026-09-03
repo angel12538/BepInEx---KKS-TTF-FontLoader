@@ -4,7 +4,7 @@
 
 本项目基于 [you9you/BepInEx-TTFLoaderPlugin](https://github.com/you9you/BepInEx-TTFLoaderPlugin) 的 Mono 版本进行修改与适配，主要用于改善 KKS 中中文 / 日文 TTF 字体的加载、TextMesh Pro（TMP）字体替换、`UnityEngine.UI.Text` 字体替换，以及与 XUnity.AutoTranslator、FreeH / HScene UI 的兼容性。
 
-当前稳定版：**v1.3.1**
+当前稳定版：**v2.1.2**
 
 ---
 
