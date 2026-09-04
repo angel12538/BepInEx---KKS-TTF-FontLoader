@@ -4,7 +4,7 @@
 
 本项目基于 [you9you/BepInEx-TTFLoaderPlugin](https://github.com/you9you/BepInEx-TTFLoaderPlugin) 的 Mono 版本进行修改与适配，主要用于改善 KKS 中中文 / 日文 TTF 字体的加载、TextMesh Pro（TMP）字体替换、`UnityEngine.UI.Text` 字体替换，以及与 XUnity.AutoTranslator、FreeH / HScene UI 的兼容性。
 
-当前稳定版：**v2.1.2**
+当前稳定版：**v2.1.3**
 
 ---
 
@@ -19,7 +19,6 @@
 - 使用 Harmony 监听运行时新创建或重新启用的文本组件。
 - 兼容 XUnity.AutoTranslator 动态翻译生成的部分文本。
 - 针对 KKS FreeH / HScene 动作选项 UI 提供稳定兼容模式。
-- 避免字体 setter 重入造成的无限递归和游戏崩溃。
 
 ---
 
@@ -249,24 +248,6 @@ BepInEx.PluginInfoProps 2.*
 
 ---
 
-## 开发说明
-
-本版本针对 KKS 做了一些额外处理，包括但不限于：
-
-- Unity 2019 Mono 环境下 `UnityEngine.TextRenderingModule` 类型引用兼容；
-- `TextAnchor`、`TextGenerator`、`HorizontalWrapMode`、`VerticalWrapMode` 等类型的程序集别名处理；
-- Harmony `set_font` 重入保护；
-- `UnityEngine.UI.Text` Dynamic Font 创建；
-- UI.Text 缺字 fallback；
-- TMP Dynamic Font Asset；
-- CJK 动态 Atlas 参数调整；
-- TMP 原始字体 fallback；
-- TMP Material / Atlas 兼容处理；
-- XUnity.AutoTranslator 动态 UI 兼容；
-- KKS FreeH / HScene ActionSubMenu 稳定兼容策略。
-
----
-
 ## 致谢 / Acknowledgements
 
 ### 特别感谢 you9you
@@ -335,7 +316,6 @@ LICENSE
 - 问题出现的具体场景，例如：
   - 标题界面；
   - 角色创建；
-  - FreeH；
   - HScene；
   - Studio。
 

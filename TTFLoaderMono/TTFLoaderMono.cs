@@ -15,6 +15,8 @@ using TMPro;
 using System.Collections;
 using System.Collections.Generic;
 using System.Text;
+using System.Reflection;
+using System.Reflection.Emit;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using HarmonyLib;
@@ -26,7 +28,7 @@ namespace TTFLoaderMono
     {
         public const string PLUGIN_GUID = "com.github.you9you.ttfloader";
         public const string PLUGIN_NAME = "TTF Font Loader (Mono)";
-        public const string PLUGIN_VERSION = "2.1.2";
+        public const string PLUGIN_VERSION = "2.1.3";
 
         private static string fontsDirectory;
         private static TTFLoaderPlugin Instance;
@@ -49,9 +51,7 @@ namespace TTFLoaderMono
         private const int TMP_MISSING_LOG_LIMIT = 80;
         private static int tmpMissingLogCount;
 
-        // 2.1.2：custom font 使用自己的 TMP Material。
-        // 不再从 KKS 原始 Material Clone Outline / Underlay / Dilate 等视觉参数，
-        // 避免 KKS 的 KKS JKG-M_3_* OutLine preset 污染整个 custom font 字体。
+        // custom font 使用自己的 TMP Material，避免 KKS 原始 Outline / Underlay 参数污染字体。
         private static readonly HashSet<int> loggedMissingTMPCodePoints = new HashSet<int>();
 
         // KKS HScene ActionSubMenu 与 XUnity.AutoTranslator 的 TMP / ScrollMask 组合存在兼容问题：
@@ -64,6 +64,10 @@ namespace TTFLoaderMono
         private static TMP_FontAsset dynamicTMPFont;
         // custom font TMP 动态 Atlas 的真实纹理。
         private static Texture runtimeTMPAtlas;
+        private static int lastLoggedTMPAtlasId;
+        private static int lastLoggedTMPAtlasWidth;
+        private static int lastLoggedTMPAtlasHeight;
+        private static int lastLoggedTMPMaterialId;
         // 记录每个 TMP_Text 原始 FontAsset / Material，用于建立 fallback 并避免重复替换。
         private static readonly Dictionary<int, TMP_FontAsset> originalTMPFontByInstanceId = new Dictionary<int, TMP_FontAsset>();
         private static readonly Dictionary<int, Material> originalTMPMaterialByInstanceId = new Dictionary<int, Material>();
@@ -77,6 +81,13 @@ namespace TTFLoaderMono
         // TMP 支持 per-character fallback。这里记录已加入 dynamicTMPFont 的原始 TMP 字体，
         // 防止重复添加同一个 FontAsset。
         private static readonly HashSet<int> registeredTMPFallbackInstanceIds = new HashSet<int>();
+        // U+180E 的代理 Character 缓存：只缓存“对象”，绝不把代理写回 FontAsset 的任何 table。
+        private static readonly Dictionary<int, TMP_Character> tmpU180EProxyCharacters =
+            new Dictionary<int, TMP_Character>();
+
+        private static int tmpU180EProxyLogCount;
+        private const int TMP_U180E_PROXY_LOG_LIMIT = 8;
+
 
         // Legacy UI.Text 本身没有像 TMP 那样的任意 FontAsset fallback table。
         // 支持 Legacy UI.Text 的混合字体 run 渲染：
@@ -966,14 +977,14 @@ namespace TTFLoaderMono
                 registeredTMPFallbackInstanceIds.Add(id);
 
                 Logger.LogInfo(
-                    $"[TTFLoader 2.1.2][TMP FALLBACK ADD] dynamic='{dynamicTMPFont.name}', " +
+                    $"[TTFLoader 2.1.3][TMP FALLBACK ADD] dynamic='{dynamicTMPFont.name}', " +
                     $"original='{originalFont.name}', count={table.Count}, registered=True");
             }
             catch (Exception ex)
             {
                 registeredTMPFallbackInstanceIds.Remove(id);
                 Logger.LogWarning(
-                    $"[TTFLoader 2.1.2][TMP FALLBACK ADD] failed for original='{originalFont.name}': {ex.Message}");
+                    $"[TTFLoader 2.1.3][TMP FALLBACK ADD] failed for original='{originalFont.name}': {ex.Message}");
             }
         }
 
@@ -1026,7 +1037,7 @@ namespace TTFLoaderMono
                 catch { }
 
                 Logger.LogInfo(
-                    $"[TTFLoader 2.1.2][TMP MATERIAL] font='{dynamicTMPFont.name}', " +
+                    $"[TTFLoader 2.1.3][TMP MATERIAL] font='{dynamicTMPFont.name}', " +
                     $"original='{(originalMaterial != null ? originalMaterial.name : "null")}', " +
                     $"shader='{(material.shader != null ? material.shader.name : "null")}', " +
                     $"atlas='{runtimeTMPAtlas.name}', cleanOutline=true, cleanUnderlay=true");
@@ -1034,7 +1045,7 @@ namespace TTFLoaderMono
             }
             catch (Exception ex)
             {
-                Logger.LogWarning($"[TTFLoader 2.1.2][TMP MATERIAL] custom font material preparation failed: {ex.Message}");
+                Logger.LogWarning($"[TTFLoader 2.1.3][TMP MATERIAL] custom font material preparation failed: {ex.Message}");
                 return dynamicTMPFont != null ? dynamicTMPFont.material : null;
             }
         }
@@ -1065,7 +1076,7 @@ namespace TTFLoaderMono
                 runtimeTMPAtlas = dynamicTMPFont.atlasTexture;
                 if (runtimeTMPAtlas == null)
                 {
-                    Logger.LogWarning("[TTFLoader 2.1.2][TMP ATLAS] dynamic FontAsset has null atlasTexture.");
+                    Logger.LogWarning("[TTFLoader 2.1.3][TMP ATLAS] dynamic FontAsset has null atlasTexture.");
                     return;
                 }
 
@@ -1079,50 +1090,43 @@ namespace TTFLoaderMono
                     try { mat.SetTexture(TMPro.ShaderUtilities.ID_MainTex, runtimeTMPAtlas); } catch { }
                 }
 
-                Logger.LogInfo(
-                    $"[TTFLoader 2.1.2][TMP ATLAS READY] atlas='{runtimeTMPAtlas.name}', " +
-                    $"size={runtimeTMPAtlas.width}x{runtimeTMPAtlas.height}, " +
-                    $"materialAtlas='{(mat != null && mat.mainTexture != null ? mat.mainTexture.name : "null")}'");
+                int atlasId = runtimeTMPAtlas.GetInstanceID();
+                int atlasWidth = runtimeTMPAtlas.width;
+                int atlasHeight = runtimeTMPAtlas.height;
+                int materialId = mat != null ? mat.GetInstanceID() : 0;
+
+                // Atlas / Material 在 TMP 生命周期中会被频繁访问。
+                // 只有实例或尺寸真正发生变化时才记录，避免 output_log 被数万条重复日志刷满。
+                if (atlasId != lastLoggedTMPAtlasId
+                    || atlasWidth != lastLoggedTMPAtlasWidth
+                    || atlasHeight != lastLoggedTMPAtlasHeight
+                    || materialId != lastLoggedTMPMaterialId)
+                {
+                    lastLoggedTMPAtlasId = atlasId;
+                    lastLoggedTMPAtlasWidth = atlasWidth;
+                    lastLoggedTMPAtlasHeight = atlasHeight;
+                    lastLoggedTMPMaterialId = materialId;
+
+                    Logger.LogInfo(
+                        $"[TTFLoader 2.1.3][TMP ATLAS READY] atlas='{runtimeTMPAtlas.name}', " +
+                        $"size={atlasWidth}x{atlasHeight}, " +
+                        $"materialAtlas='{(mat != null && mat.mainTexture != null ? mat.mainTexture.name : "null")}'");
+                }
             }
             catch (Exception ex)
             {
-                Logger.LogWarning($"[TTFLoader 2.1.2][TMP ATLAS] initialization failed: {ex.Message}");
+                Logger.LogWarning($"[TTFLoader 2.1.3][TMP ATLAS] initialization failed: {ex.Message}");
             }
         }
 
-        private const char U_MONGOLIAN_VOWEL_SEPARATOR = '\u180E';
-        private static int sanitizedTMPTextCount;
-
         /// <summary>
-        /// U+180E 在当前 KKS + 翻译链中没有可见内容，但 TMP 1.4 可能把它渲染为缺字方框。
-        /// 2.1 从显示文本中移除该字符；其它 Unicode 不做修改。
-        /// </summary>
-        private string SanitizeTMPDisplayText(string value, string path = null)
-        {
-            if (string.IsNullOrEmpty(value) || value.IndexOf(U_MONGOLIAN_VOWEL_SEPARATOR) < 0)
-                return value;
-
-            string cleaned = value.Replace(U_MONGOLIAN_VOWEL_SEPARATOR.ToString(), string.Empty);
-            if (sanitizedTMPTextCount < 30)
-            {
-                sanitizedTMPTextCount++;
-                Logger.LogInfo(
-                    $"[TTFLoader 2.1.2][TMP SANITIZE] removed U+180E path='{path ?? "<unknown>"}', " +
-                    $"before='{value}', after='{cleaned}'");
-            }
-            return cleaned;
-        }
-
-        /// <summary>
-        /// 把当前字符串中 自定义 TTF 能提供的字符提前加入动态 FontAsset；
-        /// KKS 原 FontAsset 负责它自己拥有的字符。
+        /// 将当前字符串中自定义 TTF 支持的字符提前加入 Dynamic TMP FontAsset。
+        /// U+180E 由专用兼容层处理，不写入任何 FontAsset 表。
         /// </summary>
         private void EnsureCustomTMPCharacters(string value)
         {
             if (dynamicTMPFont == null || string.IsNullOrEmpty(value))
                 return;
-
-            value = SanitizeTMPDisplayText(value);
 
             try
             {
@@ -1132,6 +1136,10 @@ namespace TTFLoaderMono
                 for (int i = 0; i < value.Length; i++)
                 {
                     char ch = value[i];
+                    // U+180E 由 GetTextElement 代理处理；绝不提交给 TryAddCharacters，
+                    // 从源头避免 TMP_FontAsset character/glyph table 被写入。
+                    if (ch == '\u180E')
+                        continue;
                     if (IsIgnorableControlCharacter(ch))
                         continue;
                     if (char.IsHighSurrogate(ch))
@@ -1163,7 +1171,7 @@ namespace TTFLoaderMono
                         {
                             tmpMissingLogCount++;
                             Logger.LogWarning(
-                                $"[TTFLoader 2.1.2][CUSTOM TTF MISSING] {DescribeCodePoint(cp)} " +
+                                $"[TTFLoader 2.1.3][CUSTOM TTF MISSING] {DescribeCodePoint(cp)} " +
                                 "not supplied by the custom TTF; KKS main/fallback FontAsset will handle it.");
                         }
                     }
@@ -1171,7 +1179,7 @@ namespace TTFLoaderMono
             }
             catch (Exception ex)
             {
-                Logger.LogDebug($"[TTFLoader 2.1.2][CUSTOM TTF] TryAddCharacters failed (non-fatal): {ex.Message}");
+                Logger.LogDebug($"[TTFLoader 2.1.3][CUSTOM TTF] TryAddCharacters failed (non-fatal): {ex.Message}");
             }
         }
 
@@ -1236,7 +1244,7 @@ namespace TTFLoaderMono
 
             try
             {
-                // TMP 1.4.1 的 TryAddCharacters 对重复字符 / 已存在字符存在已知边缘问题。
+                // TMP 1.4.x 的 TryAddCharacters 对重复字符 / 已存在字符存在边缘情况。
                 // 不再把整条字符串无条件重复塞进去，而是只提交当前 FontAsset 真正还没有的字符。
                 var needed = new StringBuilder();
                 var seen = new HashSet<char>();
@@ -1245,6 +1253,10 @@ namespace TTFLoaderMono
                 for (int i = 0; i < value.Length; i++)
                 {
                     char ch = value[i];
+
+                    // U+180E 由 GetTextElement 代理处理；绝不提交给 TryAddCharacters。
+                    if (ch == '\u180E')
+                        continue;
 
                     if (IsIgnorableControlCharacter(ch))
                         continue;
@@ -1290,9 +1302,9 @@ namespace TTFLoaderMono
                         if (loggedMissingTMPCodePoints.Add(cp) && tmpMissingLogCount < TMP_MISSING_LOG_LIMIT)
                         {
                             tmpMissingLogCount++;
-                            Logger.LogWarning($"[TTFLoader 2.1.2][TMP GLYPH MISSING] {DescribeCodePoint(cp)} (custom TTF atlas missing; original FontAsset fallback should handle it if registered)");
+                            Logger.LogWarning($"[TTFLoader 2.1.3][TMP GLYPH MISSING] {DescribeCodePoint(cp)} (custom TTF atlas missing; original FontAsset fallback should handle it if registered)");
                             if (tmpMissingLogCount == TMP_MISSING_LOG_LIMIT)
-                                Logger.LogWarning("[TTFLoader 2.1.2][TMP GLYPH MISSING] further missing-glyph logs suppressed.");
+                                Logger.LogWarning("[TTFLoader 2.1.3][TMP GLYPH MISSING] further missing-glyph logs suppressed.");
                         }
                     }
                 }
@@ -1321,7 +1333,7 @@ namespace TTFLoaderMono
             }
             catch (Exception ex)
             {
-                Logger.LogDebug($"[TTFLoader 2.1.2][TMP MATERIAL] apply failed (non-fatal): {ex.Message}");
+                Logger.LogDebug($"[TTFLoader 2.1.3][TMP MATERIAL] apply failed (non-fatal): {ex.Message}");
             }
         }
 
@@ -1444,31 +1456,20 @@ namespace TTFLoaderMono
                 AddOriginalTMPFontAsFallback(originalFont);
 
             string currentText = text.text ?? string.Empty;
-            string cleanedText = SanitizeTMPDisplayText(currentText, GetHierarchyPath(text.transform));
-            if (!string.Equals(currentText, cleanedText, StringComparison.Ordinal))
-            {
-                try
-                {
-                    applyingTMPFont = true;
-                    text.text = cleanedText;
-                }
-                finally
-                {
-                    applyingTMPFont = false;
-                }
-            }
-
-            if (text.font != dynamicTMPFont)
+if (text.font != dynamicTMPFont)
                 SetTMPFontWithoutReentry(text, dynamicTMPFont);
 
-            EnsureCustomTMPCharacters(cleanedText);
+            EnsureCustomTMPCharacters(currentText);
             EnsureTMPMaterialCompatible(text, originalMaterial);
 
             try
             {
+                // 不在 set_font / OnEnable 的 Harmony Postfix 中强制 ForceMeshUpdate。
+                // KKS + TMP 1.4.x 在 FontAsset 动态补字/换材质尚未完成时立即强刷 mesh，
+                // 容易把 TMP 推进 SetArraySizes / ParseInputText 的不稳定状态。
+                // 仅标记 dirty，让 TMP 按正常 Canvas 渲染流程刷新。
                 text.SetVerticesDirty();
                 text.SetLayoutDirty();
-                text.ForceMeshUpdate(true, true);
             }
             catch { }
 
@@ -1547,9 +1548,14 @@ namespace TTFLoaderMono
             originalTMPMaterialByInstanceId.Clear();
             loggedUnsupportedUICodePoints.Clear();
             registeredTMPFallbackInstanceIds.Clear();
+            tmpU180EProxyCharacters.Clear();
+            tmpU180EProxyLogCount = 0;
             loggedMissingTMPCodePoints.Clear();
             tmpMissingLogCount = 0;
-            sanitizedTMPTextCount = 0;
+            lastLoggedTMPAtlasId = 0;
+            lastLoggedTMPAtlasWidth = 0;
+            lastLoggedTMPAtlasHeight = 0;
+            lastLoggedTMPMaterialId = 0;
         }
 
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
@@ -1617,7 +1623,7 @@ namespace TTFLoaderMono
             {
                 int newlyAddedTMPFallbacks = registeredTMPFallbackInstanceIds.Count - tmpFallbackFontCountBefore;
                 Logger.LogInfo(
-                    $"Applied custom font 2.1.2. UI.Text={uiTextCount}, UI.NativeFallback={uiNativeFallbackCount}, " +
+                    $"Applied custom font 2.1.3. UI.Text={uiTextCount}, UI.NativeFallback={uiNativeFallbackCount}, " +
                     $"UI.MixedGlyphFallback={uiMixedFallbackCount}, UI.WholeFallback={uiWholeFallbackCount}, " +
                     $"TMP_Text={tmpTextCount}, TMP.NewFallbackFonts={newlyAddedTMPFallbacks}");
             }
@@ -1784,8 +1790,7 @@ namespace TTFLoaderMono
                     {
                         Logger.LogWarning($"TMP bootstrap failed (non-fatal): {ex.Message}");
                     }
-
-                    EnsureDynamicTMPMaterialReady();
+EnsureDynamicTMPMaterialReady();
                     Logger.LogInfo(
                         $"Successfully created TMP dynamic font: {fontName}, " +
                         $"atlas={tmpFont.atlasWidth}x{tmpFont.atlasHeight}, sampling={TMP_SAMPLING_POINT_SIZE}, padding={TMP_ATLAS_PADDING}");
@@ -1816,7 +1821,506 @@ namespace TTFLoaderMono
         }
 
         // ==============================
-        // Harmony 补丁（增强版，使用优先级和 Postfix）
+        // U+180E / TMP 1.4.0 兼容层
+        // ==============================
+        // 保留 TMP_Text.text 原样；不修改 FontAsset 的 Character/Glyph 表。
+        // GetTextElement 返回临时零宽 Character，GenerateTextMesh 仅跳过其可见网格写入。
+
+        private static TMP_Character FindZeroWidthCharacterInFont(TMP_FontAsset fontAsset)
+        {
+            if (fontAsset == null)
+                return null;
+
+            try
+            {
+                Dictionary<uint, TMP_Character> table = fontAsset.characterLookupTable;
+                if (table == null)
+                    return null;
+
+                // 优先使用语义明确的零宽格式字符。
+                uint[] preferred = { 0x200B, 0x2060, 0xFEFF };
+                for (int i = 0; i < preferred.Length; i++)
+                {
+                    TMP_Character candidate;
+                    if (table.TryGetValue(preferred[i], out candidate)
+                        && candidate != null
+                        && candidate.glyph != null)
+                    {
+                        return candidate;
+                    }
+                }
+
+                // 如果该 FontAsset 没有上述字符，则寻找任意真正零 advance 的 Glyph。
+                // 这里只读 FontAsset 表，不做任何修改。
+                foreach (KeyValuePair<uint, TMP_Character> pair in table)
+                {
+                    TMP_Character candidate = pair.Value;
+                    if (candidate == null || candidate.glyph == null)
+                        continue;
+
+                    if (Math.Abs(candidate.glyph.metrics.horizontalAdvance) < 0.0001f)
+                        return candidate;
+                }
+            }
+            catch
+            {
+                // FontAsset 正在初始化/销毁时读取表可能失败；交给调用方继续 fallback。
+            }
+
+            return null;
+        }
+
+        private static TMP_Character GetOrCreateU180EProxy(TMP_FontAsset preferredFont)
+        {
+            // 第一优先级：当前 TMP 正在搜索的 FontAsset。
+            TMP_FontAsset sourceFont = preferredFont;
+            TMP_Character sourceCharacter = FindZeroWidthCharacterInFont(sourceFont);
+
+            // 第二优先级：TTFLoader 自己的 custom FontAsset。
+            if (sourceCharacter == null && dynamicTMPFont != null && dynamicTMPFont != sourceFont)
+            {
+                sourceFont = dynamicTMPFont;
+                sourceCharacter = FindZeroWidthCharacterInFont(sourceFont);
+            }
+
+            // 第三优先级：TMP 默认 FontAsset。
+            if (sourceCharacter == null)
+            {
+                try
+                {
+                    TMP_FontAsset defaultFont = TMP_Settings.defaultFontAsset;
+                    if (defaultFont != null && defaultFont != sourceFont)
+                    {
+                        sourceFont = defaultFont;
+                        sourceCharacter = FindZeroWidthCharacterInFont(sourceFont);
+                    }
+                }
+                catch
+                {
+                    // 非致命：没有默认 FontAsset 时直接失败。
+                }
+            }
+
+            if (sourceCharacter == null || sourceCharacter.glyph == null || sourceFont == null)
+                return null;
+
+            int sourceId = sourceFont.GetInstanceID();
+
+            TMP_Character cached;
+            if (tmpU180EProxyCharacters.TryGetValue(sourceId, out cached)
+                && cached != null
+                && cached.glyph != null)
+            {
+                return cached;
+            }
+
+            try
+            {
+                // 仅创建一个托管对象；不调用 AddCharacter，不写 characterTable，
+                // 不写 characterLookupTable，也不创建新的 TextCore.Glyph。
+                TMP_Character proxy = new TMP_Character(
+                    0x180E,
+                    sourceFont,
+                    sourceCharacter.glyph);
+
+                tmpU180EProxyCharacters[sourceId] = proxy;
+
+                if (tmpU180EProxyLogCount < TMP_U180E_PROXY_LOG_LIMIT)
+                {
+                    tmpU180EProxyLogCount++;
+                    Instance.Logger.LogInfo(
+                        $"[TTFLoader 2.1.3][U+180E PROXY] sourceFont='{sourceFont.name}', " +
+                        $"sourceUnicode=U+{sourceCharacter.unicode:X4}, glyphIndex={sourceCharacter.glyphIndex}, " +
+                        "FontAsset tables unchanged=True");
+                }
+
+                return proxy;
+            }
+            catch (Exception ex)
+            {
+                Instance.Logger.LogDebug(
+                    $"[TTFLoader 2.1.3][U+180E PROXY] creation failed: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static bool IsU180ECharacter(TMP_Text text, int characterIndex)
+        {
+            if (text == null || characterIndex < 0)
+                return false;
+
+            try
+            {
+                TMP_TextInfo info = text.textInfo;
+                if (info == null || info.characterInfo == null
+                    || characterIndex >= info.characterInfo.Length)
+                    return false;
+
+                return info.characterInfo[characterIndex].character == '\u180E';
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// GenerateTextMesh Phase II 的局部 visibility gate。
+        /// 注意：这里只返回 false 给 GenerateTextMesh 的“是否写 mesh”局部变量，
+        /// 不修改 CharacterInfo.isVisible，不修改 TMP_Text.text。
+        /// </summary>
+        private static bool KeepGenerateTextMeshCharacterVisible(
+            bool currentVisible,
+            TMP_Text text,
+            int characterIndex)
+        {
+            if (!currentVisible)
+                return false;
+
+            if (IsU180ECharacter(text, characterIndex))
+                return false;
+
+            return true;
+        }
+
+        /// <summary>
+        /// TMP_Text.GetTextElement 的 Prefix。
+        /// U+180E 返回复用现有零宽 Glyph 的临时 Character，避免进入 missing-glyph 路径。
+        /// </summary>
+        [HarmonyPatch]
+        private static class TMPTextGetTextElementPatch
+        {
+            private static MethodBase TargetMethod()
+            {
+                return AccessTools.Method(
+                    typeof(TMP_Text),
+                    "GetTextElement",
+                    new Type[]
+                    {
+                        typeof(uint),
+                        typeof(TMP_FontAsset),
+                        typeof(FontStyles),
+                        typeof(FontWeight),
+                        typeof(bool).MakeByRefType()
+                    });
+            }
+
+            private static bool Prefix(
+                uint unicode,
+                TMP_FontAsset fontAsset,
+                FontStyles fontStyle,
+                FontWeight fontWeight,
+                ref bool isUsingAlternativeTypeface,
+                ref TMP_TextElement __result)
+            {
+                if (unicode != 0x180E)
+                    return true;
+
+                // 这里故意不调用原方法，也不访问/修改 FontAsset 的 Character/Glyph 表。
+                TMP_Character proxy = GetOrCreateU180EProxy(fontAsset);
+                if (proxy == null)
+                {
+                    // 没有可复用的零宽 Glyph 时，让 TMP 原始 fallback 逻辑继续工作。
+                    return true;
+                }
+
+                isUsingAlternativeTypeface = false;
+                __result = proxy;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// KKS Unity.TextMeshPro 1.4.0：在 GenerateTextMesh 的 Phase II visibility gate
+        /// 处仅关闭 U+180E 的网格写入分支，不修改 CharacterInfo.isVisible 或原始文本。
+        /// </summary>
+        [HarmonyPatch(typeof(TextMeshProUGUI), "GenerateTextMesh")]
+        private static class TMPUGUIGenerateTextMeshPatch
+        {
+            private static IEnumerable<CodeInstruction> Transpiler(
+                IEnumerable<CodeInstruction> instructions)
+            {
+                List<CodeInstruction> codes = new List<CodeInstruction>(instructions);
+                bool patched = false;
+
+                FieldInfo isVisibleField =
+                    AccessTools.Field(typeof(TMP_CharacterInfo), "isVisible");
+
+                if (isVisibleField == null)
+                {
+                    Instance.Logger.LogError(
+                        "[TTFLoader 2.1.3][U+180E PATCH] TMP_CharacterInfo.isVisible field not found.");
+                    return codes;
+                }
+
+                for (int i = 0; i < codes.Count - 3; i++)
+                {
+                    // 目标模式：
+                    //
+                    //   ... ldfld TMP_CharacterInfo.isVisible
+                    //       stloc   isCharacterVisible
+                    //       ldloc   isCharacterVisible
+                    //       brfalse ...
+                    //
+                    // 这是 KKS 自带 TMP 1.4.0 GenerateTextMesh Phase II 的实际 gate。
+                    if (!IsFieldLoad(codes[i], isVisibleField))
+                        continue;
+
+                    int visibleLocal;
+                    if (!TryGetStoreLocal(codes[i + 1], out visibleLocal))
+                        continue;
+
+                    int loadedVisibleLocal;
+                    if (!TryGetLoadLocal(codes[i + 2], out loadedVisibleLocal)
+                        || loadedVisibleLocal != visibleLocal)
+                        continue;
+
+                    if (!IsBranchFalse(codes[i + 3]))
+                        continue;
+
+                    int characterIndexLocal;
+                    if (!TryFindCharacterIndexLocalBeforeIsVisible(codes, i, out characterIndexLocal))
+                    {
+                        Instance.Logger.LogWarning(
+                            "[TTFLoader 2.1.3][U+180E PATCH] Found isVisible gate, " +
+                            "but could not identify GenerateTextMesh character-index local. " +
+                            "Patch skipped to avoid unsafe IL modification.");
+                        continue;
+                    }
+
+                    // 在 stloc visibleLocal 后插入：
+                    //
+                    //   ldloc visibleLocal
+                    //   ldarg.0
+                    //   ldloc characterIndexLocal
+                    //   call KeepGenerateTextMeshCharacterVisible
+                    //   stloc visibleLocal
+                    //
+                    // 原来的 ldloc visibleLocal / brfalse 随后继续执行。
+                    List<CodeInstruction> injected = new List<CodeInstruction>
+                    {
+                        MakeLoadLocal(visibleLocal),
+                        new CodeInstruction(OpCodes.Ldarg_0),
+                        MakeLoadLocal(characterIndexLocal),
+                        new CodeInstruction(
+                            OpCodes.Call,
+                            AccessTools.Method(
+                                typeof(TTFLoaderPlugin),
+                                "KeepGenerateTextMeshCharacterVisible",
+                                new Type[]
+                                {
+                                    typeof(bool),
+                                    typeof(TMP_Text),
+                                    typeof(int)
+                                })),
+                        MakeStoreLocal(visibleLocal)
+                    };
+
+                    codes.InsertRange(i + 2, injected);
+                    patched = true;
+
+                    Instance.Logger.LogInfo(
+                        $"[TTFLoader 2.1.3][U+180E PATCH] TextMeshProUGUI.GenerateTextMesh patched. " +
+                        $"visibilityLocal={visibleLocal}, characterIndexLocal={characterIndexLocal}");
+
+                    // KKS 1.4.0 只有一个目标 gate；只 patch 一次，避免误改其它逻辑。
+                    break;
+                }
+
+                if (!patched)
+                {
+                    Instance.Logger.LogError(
+                        "[TTFLoader 2.1.3][U+180E PATCH] GenerateTextMesh visibility gate not found. " +
+                        "U+180E mesh suppression was NOT installed.");
+                }
+
+                return codes;
+            }
+
+            private static bool IsFieldLoad(CodeInstruction instruction, FieldInfo field)
+            {
+                if (instruction == null)
+                    return false;
+
+                if (instruction.opcode != OpCodes.Ldfld
+                    && instruction.opcode != OpCodes.Ldflda)
+                    return false;
+
+                return instruction.operand is FieldInfo
+                    && (FieldInfo)instruction.operand == field;
+            }
+
+            private static bool TryGetStoreLocal(CodeInstruction instruction, out int index)
+            {
+                index = -1;
+                if (instruction == null)
+                    return false;
+
+                return TryGetLocalIndex(instruction, true, out index);
+            }
+
+            private static bool TryGetLoadLocal(CodeInstruction instruction, out int index)
+            {
+                index = -1;
+                if (instruction == null)
+                    return false;
+
+                return TryGetLocalIndex(instruction, false, out index);
+            }
+
+            private static bool TryGetLocalIndex(
+                CodeInstruction instruction,
+                bool store,
+                out int index)
+            {
+                index = -1;
+                OpCode op = instruction.opcode;
+
+                if (!store)
+                {
+                    if (op == OpCodes.Ldloc_0) { index = 0; return true; }
+                    if (op == OpCodes.Ldloc_1) { index = 1; return true; }
+                    if (op == OpCodes.Ldloc_2) { index = 2; return true; }
+                    if (op == OpCodes.Ldloc_3) { index = 3; return true; }
+                    if (op == OpCodes.Ldloc || op == OpCodes.Ldloc_S)
+                    {
+                        return TryConvertLocalOperand(instruction.operand, out index);
+                    }
+                }
+                else
+                {
+                    if (op == OpCodes.Stloc_0) { index = 0; return true; }
+                    if (op == OpCodes.Stloc_1) { index = 1; return true; }
+                    if (op == OpCodes.Stloc_2) { index = 2; return true; }
+                    if (op == OpCodes.Stloc_3) { index = 3; return true; }
+                    if (op == OpCodes.Stloc || op == OpCodes.Stloc_S)
+                    {
+                        return TryConvertLocalOperand(instruction.operand, out index);
+                    }
+                }
+
+                return false;
+            }
+
+            private static bool TryConvertLocalOperand(object operand, out int index)
+            {
+                index = -1;
+
+                if (operand is LocalBuilder)
+                {
+                    index = ((LocalBuilder)operand).LocalIndex;
+                    return true;
+                }
+
+                if (operand is int)
+                {
+                    index = (int)operand;
+                    return true;
+                }
+
+                if (operand is byte)
+                {
+                    index = (byte)operand;
+                    return true;
+                }
+
+                if (operand is short)
+                {
+                    index = (short)operand;
+                    return true;
+                }
+
+                return false;
+            }
+
+            private static bool IsBranchFalse(CodeInstruction instruction)
+            {
+                if (instruction == null)
+                    return false;
+
+                return instruction.opcode == OpCodes.Brfalse
+                    || instruction.opcode == OpCodes.Brfalse_S;
+            }
+
+            private static bool TryFindCharacterIndexLocalBeforeIsVisible(
+                List<CodeInstruction> codes,
+                int isVisibleInstructionIndex,
+                out int characterIndexLocal)
+            {
+                characterIndexLocal = -1;
+
+                // GenerateTextMesh 1.4.0 的实际访问形态为：
+                //
+                //   ldloc characterInfos
+                //   ldloc i
+                //   ldelem / ldelema TMP_CharacterInfo
+                //   ldfld isVisible
+                //
+                // 找到直接给数组索引使用的那个 local。
+                for (int p = isVisibleInstructionIndex - 1;
+                     p >= 0 && p >= isVisibleInstructionIndex - 8;
+                     p--)
+                {
+                    CodeInstruction current = codes[p];
+                    if (current == null)
+                        continue;
+
+                    if (current.opcode == OpCodes.Ldelem
+                        || current.opcode == OpCodes.Ldelema)
+                    {
+                        if (current.operand is Type
+                            && (Type)current.operand != typeof(TMP_CharacterInfo))
+                            continue;
+
+                        if (p - 1 >= 0)
+                        {
+                            int candidate;
+                            if (TryGetLoadLocal(codes[p - 1], out candidate))
+                            {
+                                characterIndexLocal = candidate;
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                return false;
+            }
+
+            private static CodeInstruction MakeLoadLocal(int index)
+            {
+                switch (index)
+                {
+                    case 0: return new CodeInstruction(OpCodes.Ldloc_0);
+                    case 1: return new CodeInstruction(OpCodes.Ldloc_1);
+                    case 2: return new CodeInstruction(OpCodes.Ldloc_2);
+                    case 3: return new CodeInstruction(OpCodes.Ldloc_3);
+                    default:
+                        if (index <= byte.MaxValue)
+                            return new CodeInstruction(OpCodes.Ldloc_S, index);
+                        return new CodeInstruction(OpCodes.Ldloc, index);
+                }
+            }
+
+            private static CodeInstruction MakeStoreLocal(int index)
+            {
+                switch (index)
+                {
+                    case 0: return new CodeInstruction(OpCodes.Stloc_0);
+                    case 1: return new CodeInstruction(OpCodes.Stloc_1);
+                    case 2: return new CodeInstruction(OpCodes.Stloc_2);
+                    case 3: return new CodeInstruction(OpCodes.Stloc_3);
+                    default:
+                        if (index <= byte.MaxValue)
+                            return new CodeInstruction(OpCodes.Stloc_S, index);
+                        return new CodeInstruction(OpCodes.Stloc, index);
+                }
+            }
+        }
+
+        // ==============================
+        // Harmony 补丁
+        // ==============================
         // ==============================
 
         /// <summary>
@@ -1874,37 +2378,6 @@ namespace TTFLoaderMono
             {
                 if (Instance != null)
                     Instance.ApplyFontToTMPText(__instance);
-            }
-        }
-
-        /// <summary>
-        /// 在翻译插件后写入 TMP 文本时清理 U+180E，避免其变成方框。
-        /// </summary>
-        [HarmonyPatch(typeof(TMP_Text), "set_text")]
-        [HarmonyPriority(Priority.Last)]
-        private static class TMPTextSetTextPatch
-        {
-            private static void Postfix(TMP_Text __instance)
-            {
-                if (Instance == null || dynamicTMPFont == null || applyingTMPFont || __instance == null)
-                    return;
-
-                string value = __instance.text;
-                string cleaned = Instance.SanitizeTMPDisplayText(value, GetHierarchyPath(__instance.transform));
-                if (string.Equals(value, cleaned, StringComparison.Ordinal))
-                    return;
-
-                try
-                {
-                    applyingTMPFont = true;
-                    __instance.text = cleaned;
-                }
-                finally
-                {
-                    applyingTMPFont = false;
-                }
-
-                Instance.ApplyFontToTMPText(__instance);
             }
         }
 
