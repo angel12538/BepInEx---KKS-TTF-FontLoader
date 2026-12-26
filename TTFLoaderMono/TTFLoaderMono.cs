@@ -28,7 +28,7 @@ namespace TTFLoaderMono
     {
         public const string PLUGIN_GUID = "com.github.angel12538.kks.ttfloader";
         public const string PLUGIN_NAME = "TTF Font Loader (Mono)";
-        public const string PLUGIN_VERSION = "2.2.0";
+        public const string PLUGIN_VERSION = "2.2.1";
 
         private static string fontsDirectory;
         private static TTFLoaderPlugin Instance;
@@ -74,10 +74,14 @@ namespace TTFLoaderMono
         // 让该 Text 整体回退到原游戏字体，避免显示 tofu 方框。
         private static readonly Dictionary<int, Font> originalUIFontByInstanceId = new Dictionary<int, Font>();
         private static readonly HashSet<int> loggedUnsupportedUICodePoints = new HashSet<int>();
+        // 已知可被当前 dynamicFont 渲染的字符，避免逐帧重复 HasCharacter 查询。
+        private static readonly HashSet<char> knownPresentUIChars = new HashSet<char>();
 
         // TMP 支持 per-character fallback。这里记录已加入 dynamicTMPFont 的原始 TMP 字体，
         // 防止重复添加同一个 FontAsset。
         private static readonly HashSet<int> registeredTMPFallbackInstanceIds = new HashSet<int>();
+        // 已知可被当前 dynamicTMPFont 渲染的字符，避免逐帧重复 HasCharacter 查询。
+        private static readonly HashSet<char> knownPresentTMPChars = new HashSet<char>();
         // U+180E 的代理 Character 缓存：只缓存“对象”，绝不把代理写回 FontAsset 的任何 table。
         private static readonly Dictionary<int, TMP_Character> tmpU180EProxyCharacters =
             new Dictionary<int, TMP_Character>();
@@ -96,6 +100,7 @@ namespace TTFLoaderMono
             public Font OriginalFont;
             public GameObject OverlayRoot;
             public Color SourceColor = Color.white;
+            public string LastText;
         }
 
         private sealed class UIFontRun
@@ -253,9 +258,7 @@ namespace TTFLoaderMono
 
             try
             {
-                int count = Math.Max(1, registeredUIFontFaceCount);
-                for (int i = 0; i < count; i++)
-                    RemoveFontResourceEx(registeredUIFontPath, FONT_RESOURCE_SHARED, IntPtr.Zero);
+                RemoveFontResourceEx(registeredUIFontPath, FONT_RESOURCE_SHARED, IntPtr.Zero);
 
                 BroadcastFontChange();
                 Logger.LogInfo("Removed temporary Dynamic UI.Text font registration.");
@@ -838,7 +841,8 @@ namespace TTFLoaderMono
             {
                 Source = source,
                 OriginalFont = originalFont,
-                SourceColor = source.color
+                SourceColor = source.color,
+                LastText = value
             };
 
             var root = new GameObject("__TTFLoader_MixedFontRuns", typeof(RectTransform));
@@ -974,14 +978,14 @@ namespace TTFLoaderMono
                 registeredTMPFallbackInstanceIds.Add(id);
 
                 Logger.LogInfo(
-                    $"[TTFLoader 2.2.0][TMP FALLBACK ADD] dynamic='{dynamicTMPFont.name}', " +
+                    $"[TTFLoader {PLUGIN_VERSION}][TMP FALLBACK ADD] dynamic='{dynamicTMPFont.name}', " +
                     $"original='{originalFont.name}', count={table.Count}, registered=True");
             }
             catch (Exception ex)
             {
                 registeredTMPFallbackInstanceIds.Remove(id);
                 Logger.LogWarning(
-                    $"[TTFLoader 2.2.0][TMP FALLBACK ADD] failed for original='{originalFont.name}': {ex.Message}");
+                    $"[TTFLoader {PLUGIN_VERSION}][TMP FALLBACK ADD] failed for original='{originalFont.name}': {ex.Message}");
             }
         }
 
@@ -1007,7 +1011,7 @@ namespace TTFLoaderMono
                 if (loggedTMPMaterialOriginalNames.Add(origName))
                 {
                     Logger.LogInfo(
-                        $"[TTFLoader 2.2.0][TMP MATERIAL] font='{dynamicTMPFont.name}', " +
+                        $"[TTFLoader {PLUGIN_VERSION}][TMP MATERIAL] font='{dynamicTMPFont.name}', " +
                         $"original='{origName}', " +
                         $"shader='{(material.shader != null ? material.shader.name : "null")}', " +
                         $"atlas='{runtimeTMPAtlas.name}', cleanOutline=true, cleanUnderlay=true");
@@ -1017,7 +1021,7 @@ namespace TTFLoaderMono
             }
             catch (Exception ex)
             {
-                Logger.LogWarning($"[TTFLoader 2.2.0][TMP MATERIAL] custom font material preparation failed: {ex.Message}");
+                Logger.LogWarning($"[TTFLoader {PLUGIN_VERSION}][TMP MATERIAL] custom font material preparation failed: {ex.Message}");
                 return dynamicTMPFont != null ? dynamicTMPFont.material : null;
             }
         }
@@ -1063,7 +1067,7 @@ namespace TTFLoaderMono
                 runtimeTMPAtlas = dynamicTMPFont.atlasTexture;
                 if (runtimeTMPAtlas == null)
                 {
-                    Logger.LogWarning("[TTFLoader 2.2.0][TMP ATLAS] dynamic FontAsset has null atlasTexture.");
+                    Logger.LogWarning($"[TTFLoader {PLUGIN_VERSION}][TMP ATLAS] dynamic FontAsset has null atlasTexture.");
                     return;
                 }
 
@@ -1101,13 +1105,13 @@ namespace TTFLoaderMono
                 preparedTMPAtlasId = runtimeTMPAtlas.GetInstanceID();
 
                 Logger.LogInfo(
-                    $"[TTFLoader 2.2.0][TMP MATERIAL PREPARE] font='{dynamicTMPFont.name}', " +
+                    $"[TTFLoader {PLUGIN_VERSION}][TMP MATERIAL PREPARE] font='{dynamicTMPFont.name}', " +
                     $"materialId={preparedTMPMaterialId}, atlasId={preparedTMPAtlasId}, " +
                     $"size={runtimeTMPAtlas.width}x{runtimeTMPAtlas.height}");
             }
             catch (Exception ex)
             {
-                Logger.LogWarning($"[TTFLoader 2.2.0][TMP MATERIAL] prepare once failed: {ex.Message}");
+                Logger.LogWarning($"[TTFLoader {PLUGIN_VERSION}][TMP MATERIAL] prepare once failed: {ex.Message}");
             }
         }
 
@@ -1136,7 +1140,7 @@ namespace TTFLoaderMono
             }
             catch (Exception ex)
             {
-                Logger.LogWarning($"[TTFLoader 2.2.0][TMP ATLAS] initialization failed: {ex.Message}");
+                Logger.LogWarning($"[TTFLoader {PLUGIN_VERSION}][TMP ATLAS] initialization failed: {ex.Message}");
             }
         }
 
@@ -1144,15 +1148,15 @@ namespace TTFLoaderMono
         /// 将当前字符串中自定义 TTF 支持的字符提前加入 Dynamic TMP FontAsset。
         /// U+180E 由专用兼容层处理，不写入任何 FontAsset 表。
         /// </summary>
-        private void EnsureCustomTMPCharacters(string value)
+        private bool EnsureCustomTMPCharacters(string value)
         {
             if (dynamicTMPFont == null || string.IsNullOrEmpty(value))
-                return;
+                return false;
 
             try
             {
-                var needed = new StringBuilder();
-                var seen = new HashSet<char>();
+                StringBuilder needed = null;
+                HashSet<char> seen = null;
 
                 for (int i = 0; i < value.Length; i++)
                 {
@@ -1169,38 +1173,67 @@ namespace TTFLoaderMono
                             i++;
                         continue;
                     }
-                    if (char.IsLowSurrogate(ch) || !seen.Add(ch))
+                    if (char.IsLowSurrogate(ch))
+                        continue;
+                    if (knownPresentTMPChars.Contains(ch))
                         continue;
 
                     bool present = false;
                     try { present = dynamicTMPFont.HasCharacter(ch); } catch { }
-                    if (!present)
+                    if (present)
+                    {
+                        knownPresentTMPChars.Add(ch);
+                        continue;
+                    }
+
+                    if (seen == null)
+                    {
+                        seen = new HashSet<char>();
+                        needed = new StringBuilder();
+                    }
+                    if (seen.Add(ch))
                         needed.Append(ch);
                 }
 
-                if (needed.Length == 0)
-                    return;
+                if (needed == null || needed.Length == 0)
+                    return false;
 
                 string missing;
                 dynamicTMPFont.TryAddCharacters(needed.ToString(), out missing);
+
+                bool anyAdded = false;
+                for (int i = 0; i < needed.Length; i++)
+                {
+                    char ch = needed[i];
+                    bool added = string.IsNullOrEmpty(missing) || missing.IndexOf(ch) < 0;
+                    if (added)
+                    {
+                        knownPresentTMPChars.Add(ch);
+                        anyAdded = true;
+                    }
+                }
+
                 if (!string.IsNullOrEmpty(missing))
                 {
                     foreach (char ch in missing)
                     {
                         int cp = ch;
-                        if (loggedMissingTMPCodePoints.Add(cp) && tmpMissingLogCount < TMP_MISSING_LOG_LIMIT)
+                        if (tmpMissingLogCount < TMP_MISSING_LOG_LIMIT && loggedMissingTMPCodePoints.Add(cp))
                         {
                             tmpMissingLogCount++;
                             Logger.LogWarning(
-                                $"[TTFLoader 2.2.0][CUSTOM TTF MISSING] {DescribeCodePoint(cp)} " +
+                                $"[TTFLoader {PLUGIN_VERSION}][CUSTOM TTF MISSING] {DescribeCodePoint(cp)} " +
                                 "not supplied by the custom TTF; KKS main/fallback FontAsset will handle it.");
                         }
                     }
                 }
+
+                return anyAdded;
             }
             catch (Exception ex)
             {
-                Logger.LogDebug($"[TTFLoader 2.2.0][CUSTOM TTF] TryAddCharacters failed (non-fatal): {ex.Message}");
+                Logger.LogDebug($"[TTFLoader {PLUGIN_VERSION}][CUSTOM TTF] TryAddCharacters failed (non-fatal): {ex.Message}");
+                return false;
             }
         }
 
@@ -1262,19 +1295,55 @@ namespace TTFLoaderMono
 
             int id = text.GetInstanceID();
 
-            // 如果当前字体不是自定义字体且存在混合状态，说明混合状态已过时，需清除以便重新应用。
-            if (text.font != dynamicFont && mixedUIStates.ContainsKey(id))
+            MixedUITextState existingState;
+            if (mixedUIStates.TryGetValue(id, out existingState))
             {
+                // 混合字体 overlay 已存在：仅当源文本、字体归属与文本内容均未变化时保持稳定。
+                if (existingState != null
+                    && existingState.Source != null
+                    && existingState.OverlayRoot != null
+                    && (text.font == existingState.OriginalFont || text.font == dynamicFont)
+                    && string.Equals(existingState.LastText, text.text, StringComparison.Ordinal))
+                {
+                    return UITextApplyResult.MixedFallback;
+                }
+
                 DestroyMixedUIState(id, true);
             }
 
-            // 已有混合字体 overlay：保持稳定，避免文本重复激活时反复销毁重建导致闪烁。
-            if (mixedUIStates.ContainsKey(id))
-                return UITextApplyResult.MixedFallback;
-
-            // 已应用自定义字体：无需重复处理。
+            // 已应用自定义字体：先用零分配快速路径确认所有字符都受支持，
+            // 全部支持时直接返回，避免逐帧重复 CanDynamicUIFontRender。
             if (text.font == dynamicFont)
-                return UITextApplyResult.CustomFont;
+            {
+                string current = text.text;
+                if (string.IsNullOrEmpty(current))
+                    return UITextApplyResult.CustomFont;
+
+                bool allSupported = true;
+                for (int i = 0; i < current.Length; i++)
+                {
+                    char ch = current[i];
+                    if (IsIgnorableControlCharacter(ch))
+                        continue;
+                    if (char.IsHighSurrogate(ch) || char.IsLowSurrogate(ch))
+                    {
+                        allSupported = false;
+                        break;
+                    }
+                    if (knownPresentUIChars.Contains(ch))
+                        continue;
+                    if (DynamicFontHasCharacter(ch))
+                    {
+                        knownPresentUIChars.Add(ch);
+                        continue;
+                    }
+                    allSupported = false;
+                    break;
+                }
+
+                if (allSupported)
+                    return UITextApplyResult.CustomFont;
+            }
 
             Font originalFont;
             if (!originalUIFontByInstanceId.TryGetValue(id, out originalFont))
@@ -1360,18 +1429,21 @@ namespace TTFLoaderMono
             if (materialChanged)
                 text.fontSharedMaterial = desired;
 
-            EnsureCustomTMPCharacters(currentText);
+            bool charsAdded = EnsureCustomTMPCharacters(currentText);
 
-            try
+            if (fontChanged || materialChanged || charsAdded)
             {
-                // 不在 set_font / OnEnable 的 Harmony Postfix 中强制 ForceMeshUpdate。
-                // KKS + TMP 1.4.x 在 FontAsset 动态补字/换材质尚未完成时立即强刷 mesh，
-                // 容易把 TMP 推进 SetArraySizes / ParseInputText 的不稳定状态。
-                // 仅标记 dirty，让 TMP 按正常 Canvas 渲染流程刷新。
-                text.SetVerticesDirty();
-                text.SetLayoutDirty();
+                try
+                {
+                    // 不在 set_font / OnEnable 的 Harmony Postfix 中强制 ForceMeshUpdate。
+                    // KKS + TMP 1.4.x 在 FontAsset 动态补字/换材质尚未完成时立即强刷 mesh，
+                    // 容易把 TMP 推进 SetArraySizes / ParseInputText 的不稳定状态。
+                    // 仅标记 dirty，让 TMP 按正常 Canvas 渲染流程刷新。
+                    text.SetVerticesDirty();
+                    text.SetLayoutDirty();
+                }
+                catch { }
             }
-            catch { }
 
             // font/material 变化时同步 Masking / Stencil / Clipping，并刷新 TMP_SubMeshUI 子网格。
             // 不在 OnEnable 内 ForceMeshUpdate；RecalculateClipping/Masking 只更新 stencil，不生成 mesh。
@@ -1467,6 +1539,12 @@ namespace TTFLoaderMono
             }
             Instance = null;
 
+            if (pendingSceneApplyCoroutine != null)
+            {
+                StopCoroutine(pendingSceneApplyCoroutine);
+                pendingSceneApplyCoroutine = null;
+            }
+
             // 移除为 UI.Text 动态字体临时注册到 Windows 字体资源表的字体。
             UnregisterDynamicUIFont();
 
@@ -1493,14 +1571,23 @@ namespace TTFLoaderMono
             preparedTMPAtlasId = 0;
             loggedTMPMaterialOriginalNames.Clear();
             runtimeTMPAtlas = null;
+            knownPresentUIChars.Clear();
+            knownPresentTMPChars.Clear();
         }
+
+        private Coroutine pendingSceneApplyCoroutine;
 
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
             // 不再调用 ClearFontAssetData。
             // TMP 1.4.x 的运行时 Dynamic FontAsset 在清空后会出现已 bootstrap 的字符仍然 TryAddCharacters 失败的问题。
             // 通过较小 sampling/padding + 跳过 inactive TMP 模板控制 atlas 占用即可。
-            StartCoroutine(ApplyFontAfterDelay());
+            if (pendingSceneApplyCoroutine != null)
+            {
+                StopCoroutine(pendingSceneApplyCoroutine);
+                pendingSceneApplyCoroutine = null;
+            }
+            pendingSceneApplyCoroutine = StartCoroutine(ApplyFontAfterDelay());
         }
 
         private IEnumerator ApplyFontAfterDelay()
@@ -1509,6 +1596,7 @@ namespace TTFLoaderMono
             yield return null; // 再等一帧（更保险，确保所有 Start/Awake 完成）
 
             ApplyCustomFontToAllTexts();
+            pendingSceneApplyCoroutine = null;
         }
 
         /// <summary>
@@ -1523,11 +1611,18 @@ namespace TTFLoaderMono
             int tmpTextCount = 0;
             int tmpFallbackFontCountBefore = registeredTMPFallbackInstanceIds.Count;
 
+            var aliveUIIds = new HashSet<int>();
+            var aliveTMPIds = new HashSet<int>();
+
             if (dynamicFont != null && dynamicFont.dynamic)
             {
                 var allTexts = UnityEngine.Resources.FindObjectsOfTypeAll<UnityEngine.UI.Text>();
                 foreach (var text in allTexts)
                 {
+                    if (text == null || text.gameObject == null)
+                        continue;
+                    aliveUIIds.Add(text.GetInstanceID());
+
                     switch (ApplyFontToUIText(text))
                     {
                         case UITextApplyResult.CustomFont: uiTextCount++; break;
@@ -1545,6 +1640,7 @@ namespace TTFLoaderMono
                 {
                     if (text == null || text.gameObject == null)
                         continue;
+                    aliveTMPIds.Add(text.GetInstanceID());
 
                     // Resources.FindObjectsOfTypeAll 会返回大量 inactive UI 模板。
                     // 这些模板无需提前占用唯一的 TMP 1.4 atlas；真正启用时 OnEnable Patch 会处理。
@@ -1556,11 +1652,59 @@ namespace TTFLoaderMono
                 }
             }
 
+            // 修剪已销毁实例的缓存，避免实例 ID 被复用后使用过期映射。
+            if (dynamicFont != null && dynamicFont.dynamic)
+            {
+                var staleUIFontIds = new List<int>();
+                foreach (int key in originalUIFontByInstanceId.Keys)
+                {
+                    if (!aliveUIIds.Contains(key))
+                        staleUIFontIds.Add(key);
+                }
+                foreach (int key in staleUIFontIds)
+                    originalUIFontByInstanceId.Remove(key);
+
+                var orphanIds = new List<int>();
+                foreach (var kv in mixedUIStates)
+                {
+                    if (!aliveUIIds.Contains(kv.Key)
+                        || kv.Value == null
+                        || kv.Value.Source == null
+                        || kv.Value.OverlayRoot == null)
+                    {
+                        orphanIds.Add(kv.Key);
+                    }
+                }
+                foreach (int id in orphanIds)
+                    DestroyMixedUIState(id, false);
+            }
+
+            if (dynamicTMPFont != null)
+            {
+                var staleTMPFontIds = new List<int>();
+                foreach (int key in originalTMPFontByInstanceId.Keys)
+                {
+                    if (!aliveTMPIds.Contains(key))
+                        staleTMPFontIds.Add(key);
+                }
+                foreach (int key in staleTMPFontIds)
+                    originalTMPFontByInstanceId.Remove(key);
+
+                var staleTMPMaterialIds = new List<int>();
+                foreach (int key in originalTMPMaterialByInstanceId.Keys)
+                {
+                    if (!aliveTMPIds.Contains(key))
+                        staleTMPMaterialIds.Add(key);
+                }
+                foreach (int key in staleTMPMaterialIds)
+                    originalTMPMaterialByInstanceId.Remove(key);
+            }
+
             if (logResults)
             {
                 int newlyAddedTMPFallbacks = registeredTMPFallbackInstanceIds.Count - tmpFallbackFontCountBefore;
                 Logger.LogInfo(
-                    $"Applied custom font 2.2.0. UI.Text={uiTextCount}, UI.NativeFallback={uiNativeFallbackCount}, " +
+                    $"Applied custom font {PLUGIN_VERSION}. UI.Text={uiTextCount}, UI.NativeFallback={uiNativeFallbackCount}, " +
                     $"UI.MixedGlyphFallback={uiMixedFallbackCount}, UI.WholeFallback={uiWholeFallbackCount}, " +
                     $"TMP_Text={tmpTextCount}, TMP.NewFallbackFonts={newlyAddedTMPFallbacks}");
             }
@@ -1748,6 +1892,8 @@ namespace TTFLoaderMono
                 return null;
             }
 
+            TMP_FontAsset createdTmpFont = null;
+
             try
             {
                 Logger.LogInfo($"Found TTF file: {ttfPath}");
@@ -1770,7 +1916,10 @@ namespace TTFLoaderMono
                 // 不再把 fileFont 直接赋给 UI.Text，否则 BestFit / 动态字号 / 样式会报错。
                 dynamicFont = CreateDynamicUIFontFromTTF(ttfPath, fontName);
                 if (dynamicFont != null)
+                {
+                    knownPresentUIChars.Clear();
                     Logger.LogInfo($"Dynamic UI.Text font ready: {dynamicFont.name}");
+                }
                 else
                     Logger.LogWarning("Dynamic UI.Text font unavailable; UI.Text replacement is disabled, TMP replacement will continue.");
 
@@ -1790,7 +1939,8 @@ namespace TTFLoaderMono
                 if (tmpFont != null)
                 {
                     tmpFont.name = fontName;
-                    dynamicTMPFont = tmpFont;
+                    createdTmpFont = tmpFont;
+                    knownPresentTMPChars.Clear();
 
                     // 规范 m_FaceInfo 的 ascent/descent/lineHeight，避免 Ellipsis/Truncate 在
                     // 大 hhea 指标字体下（如 Source Han / Noto CJK）提前以 ETX 中止行 0。
@@ -1812,6 +1962,7 @@ namespace TTFLoaderMono
                         Logger.LogWarning($"TMP bootstrap failed (non-fatal): {ex.Message}");
                     }
 
+                    dynamicTMPFont = tmpFont;
                     EnsureDynamicTMPMaterialReady();
                     Logger.LogInfo(
                         $"Successfully created TMP dynamic font: {fontName}, " +
@@ -1824,6 +1975,8 @@ namespace TTFLoaderMono
             catch (Exception ex)
             {
                 Logger.LogError($"Direct TTF -> TMP creation threw for {fontName}: {ex.Message}\n{ex.StackTrace}");
+                if (createdTmpFont != null && dynamicTMPFont == createdTmpFont)
+                    dynamicTMPFont = null;
             }
 
             // TMP 创建失败不影响已经独立创建好的 Dynamic UI.Text 字体。
@@ -1832,6 +1985,8 @@ namespace TTFLoaderMono
                 try
                 {
                     dynamicFont = LoadTTF(fontName, true);
+                    if (dynamicFont != null)
+                        knownPresentUIChars.Clear();
                 }
                 catch (Exception ex)
                 {
@@ -1950,8 +2105,8 @@ namespace TTFLoaderMono
                 if (tmpU180EProxyLogCount < TMP_U180E_PROXY_LOG_LIMIT)
                 {
                     tmpU180EProxyLogCount++;
-                    Instance.Logger.LogInfo(
-                        $"[TTFLoader 2.2.0][U+180E PROXY] sourceFont='{sourceFont.name}', " +
+                    Instance?.Logger?.LogInfo(
+                        $"[TTFLoader {PLUGIN_VERSION}][U+180E PROXY] sourceFont='{sourceFont.name}', " +
                         $"sourceUnicode=U+{sourceCharacter.unicode:X4}, glyphIndex={sourceCharacter.glyphIndex}, " +
                         "FontAsset tables unchanged=True");
                 }
@@ -1960,8 +2115,8 @@ namespace TTFLoaderMono
             }
             catch (Exception ex)
             {
-                Instance.Logger.LogDebug(
-                    $"[TTFLoader 2.2.0][U+180E PROXY] creation failed: {ex.Message}");
+                Instance?.Logger?.LogDebug(
+                    $"[TTFLoader {PLUGIN_VERSION}][U+180E PROXY] creation failed: {ex.Message}");
                 return null;
             }
         }
@@ -2070,8 +2225,8 @@ namespace TTFLoaderMono
 
                 if (isVisibleField == null)
                 {
-                    Instance.Logger.LogError(
-                        "[TTFLoader 2.2.0][U+180E PATCH] TMP_CharacterInfo.isVisible field not found.");
+                    Instance?.Logger?.LogError(
+                        $"[TTFLoader {PLUGIN_VERSION}][U+180E PATCH] TMP_CharacterInfo.isVisible field not found.");
                     return codes;
                 }
 
@@ -2103,8 +2258,8 @@ namespace TTFLoaderMono
                     int characterIndexLocal;
                     if (!TryFindCharacterIndexLocalBeforeIsVisible(codes, i, out characterIndexLocal))
                     {
-                        Instance.Logger.LogWarning(
-                            "[TTFLoader 2.2.0][U+180E PATCH] Found isVisible gate, " +
+                        Instance?.Logger?.LogWarning(
+                            $"[TTFLoader {PLUGIN_VERSION}][U+180E PATCH] Found isVisible gate, " +
                             "but could not identify GenerateTextMesh character-index local. " +
                             "Patch skipped to avoid unsafe IL modification.");
                         continue;
@@ -2141,8 +2296,8 @@ namespace TTFLoaderMono
                     codes.InsertRange(i + 2, injected);
                     patched = true;
 
-                    Instance.Logger.LogInfo(
-                        $"[TTFLoader 2.2.0][U+180E PATCH] TextMeshProUGUI.GenerateTextMesh patched. " +
+                    Instance?.Logger?.LogInfo(
+                        $"[TTFLoader {PLUGIN_VERSION}][U+180E PATCH] TextMeshProUGUI.GenerateTextMesh patched. " +
                         $"visibilityLocal={visibleLocal}, characterIndexLocal={characterIndexLocal}");
 
                     // KKS 1.4.0 只有一个目标 gate；只 patch 一次，避免误改其它逻辑。
@@ -2151,8 +2306,8 @@ namespace TTFLoaderMono
 
                 if (!patched)
                 {
-                    Instance.Logger.LogError(
-                        "[TTFLoader 2.2.0][U+180E PATCH] GenerateTextMesh visibility gate not found. " +
+                    Instance?.Logger?.LogError(
+                        $"[TTFLoader {PLUGIN_VERSION}][U+180E PATCH] GenerateTextMesh visibility gate not found. " +
                         "U+180E mesh suppression was NOT installed.");
                 }
 
@@ -2319,7 +2474,7 @@ namespace TTFLoaderMono
                     case 3: return new CodeInstruction(OpCodes.Ldloc_3);
                     default:
                         if (index <= byte.MaxValue)
-                            return new CodeInstruction(OpCodes.Ldloc_S, index);
+                            return new CodeInstruction(OpCodes.Ldloc_S, (byte)index);
                         return new CodeInstruction(OpCodes.Ldloc, index);
                 }
             }
@@ -2334,7 +2489,7 @@ namespace TTFLoaderMono
                     case 3: return new CodeInstruction(OpCodes.Stloc_3);
                     default:
                         if (index <= byte.MaxValue)
-                            return new CodeInstruction(OpCodes.Stloc_S, index);
+                            return new CodeInstruction(OpCodes.Stloc_S, (byte)index);
                         return new CodeInstruction(OpCodes.Stloc, index);
                 }
             }
@@ -2342,7 +2497,6 @@ namespace TTFLoaderMono
 
         // ==============================
         // Harmony 补丁
-        // ==============================
         // ==============================
 
         /// <summary>
@@ -2357,6 +2511,29 @@ namespace TTFLoaderMono
                 if (Instance == null || dynamicFont == null || applyingUIFont)
                     return;
                 // 在原始 setter 执行后，检查并修正字体。插件自身赋值由 applyingUIFont 阻止重入。
+                Instance.ApplyFontToUIText(__instance);
+            }
+        }
+
+        /// <summary>
+        /// 拦截 UnityEngine.UI.Text.set_text，在动态文本更新时重新评估字体。
+        /// 绝不修改 __instance.text，仅在文本变化后重新应用自定义字体。
+        /// </summary>
+        [HarmonyPatch(typeof(UnityEngine.UI.Text), "set_text")]
+        [HarmonyPriority(Priority.Last)]
+        private static class UITextSetTextPatch
+        {
+            private static void Postfix(UnityEngine.UI.Text __instance)
+            {
+                if (Instance == null || dynamicFont == null || applyingUIFont || __instance == null)
+                    return;
+                if (__instance.gameObject == null || !__instance.gameObject.activeInHierarchy)
+                    return;
+                if (__instance.gameObject.name == "FallbackGlyphRun" || __instance.gameObject.name == "CustomFontRun")
+                    return;
+                if (__instance.transform.parent != null && __instance.transform.parent.gameObject.name == "__TTFLoader_MixedFontRuns")
+                    return;
+
                 Instance.ApplyFontToUIText(__instance);
             }
         }
