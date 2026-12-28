@@ -29,7 +29,7 @@ namespace TTFLoaderMono
     {
         public const string PLUGIN_GUID = "com.github.angel12538.kks.ttfloader";
         public const string PLUGIN_NAME = "TTF Font Loader (Mono)";
-        public const string PLUGIN_VERSION = "2.2.2";
+        public const string PLUGIN_VERSION = "2.2.3";
 
         private static string fontsDirectory;
         private static TTFLoaderPlugin Instance;
@@ -45,14 +45,16 @@ namespace TTFLoaderMono
         // 对 CJK 字体，64/5 在 4096 atlas 中实际只能容纳约 700 多个 glyph；
         // 使用更小的 SDF sampling / padding 可以显著提高容量，同时仍足够覆盖 KKS 常见 UI 字号。
         private const int TMP_SAMPLING_POINT_SIZE = 32;
-        private const int TMP_ATLAS_PADDING = 3;
+        private const int TMP_ATLAS_PADDING = 4;
         private const int TMP_ATLAS_SIZE = 4096;
 
         // 缺字日志只保留有限条，避免 atlas 满时日志洪泛 / FINDSTR 写入错误。
         private const int TMP_MISSING_LOG_LIMIT = 80;
         private static int tmpMissingLogCount;
 
-        // custom font 使用自己的 TMP Material，避免 KKS 原始 Outline / Underlay 参数污染字体。
+        // 以 custom font 的 TMP Material 为母版：除自定义彩色 _FaceColor 材质外，
+        // 亦为教程插图配文材质（名称含 Tutorial_Outline 且带描边）按需克隆并迁移颜色与安全外描边参数，
+        // 其余白色字面材质（主菜单、侧边栏、横幅等）统一复用无描边母版，避免纹理/Shader 污染字体并保持菜单纯净。
         private static readonly HashSet<int> loggedMissingTMPCodePoints = new HashSet<int>();
 
         // 用于替换 UnityEngine.UI.Text 组件的字体
@@ -77,6 +79,8 @@ namespace TTFLoaderMono
         // 记录每个 TMP_Text 原始 FontAsset / Material，用于建立 fallback 并避免重复替换。
         private static readonly Dictionary<int, TMP_FontAsset> originalTMPFontByInstanceId = new Dictionary<int, TMP_FontAsset>();
         private static readonly Dictionary<int, Material> originalTMPMaterialByInstanceId = new Dictionary<int, Material>();
+        private static readonly Dictionary<int, Material> customTMPMaterialByOriginalId = new Dictionary<int, Material>();
+        private static readonly HashSet<int> ownedCustomTMPMaterialIds = new HashSet<int>();
 
         // UI.Text 没有 TMP 那样的 FontAsset fallback table。
         // 因此必须记住每个 Text 原来的字体：当自定义 TTF 缺少某个 glyph 时，
@@ -1956,39 +1960,163 @@ namespace TTFLoaderMono
         }
 
         /// <summary>
-        /// 返回 自定义 TTF 对应的 TMP Material。
-        /// originalMaterial 仅用于日志诊断，不参与材质创建；材质只在必要时准备一次。
+        /// 销毁并清空基于 custom FontAsset 材质母版创建的克隆材质缓存。
+        /// </summary>
+        private static void ClearCachedCustomTMPMaterials()
+        {
+            foreach (var pair in customTMPMaterialByOriginalId)
+            {
+                if (pair.Value != null)
+                {
+                    try { UnityEngine.Object.Destroy(pair.Value); } catch { }
+                }
+            }
+            customTMPMaterialByOriginalId.Clear();
+            ownedCustomTMPMaterialIds.Clear();
+        }
+
+        private static float GetMaterialFloatOrDefault(Material material, string propertyName, float defaultValue)
+        {
+            if (material == null || string.IsNullOrEmpty(propertyName))
+                return defaultValue;
+
+            try
+            {
+                if (material.HasProperty(propertyName))
+                    return material.GetFloat(propertyName);
+            }
+            catch { }
+
+            return defaultValue;
+        }
+
+        private static Color GetMaterialColorOrDefault(Material material, string propertyName, Color defaultValue)
+        {
+            if (material == null || string.IsNullOrEmpty(propertyName))
+                return defaultValue;
+
+            try
+            {
+                if (material.HasProperty(propertyName))
+                    return material.GetColor(propertyName);
+            }
+            catch { }
+
+            return defaultValue;
+        }
+
+        private static bool ColorDiffersFromWhite(Color color)
+        {
+            return Math.Abs(color.r - 1f) > 0.01f
+                || Math.Abs(color.g - 1f) > 0.01f
+                || Math.Abs(color.b - 1f) > 0.01f
+                || Math.Abs(color.a - 1f) > 0.01f;
+        }
+
+        /// <summary>
+        /// 返回自定义 TTF 对应的 TMP Material。
+        /// 白色字面材质直接复用无描边 baseMat（保持普通菜单纯净清晰）；
+        /// 仅当原材质包含自定义彩色 _FaceColor 时，以 baseMat 为母版克隆并安全迁移颜色与外描边参数，
+        /// 绝不克隆 originalMaterial，确保 _MainTex / Shader / Atlas 尺寸与 Stencil/Mask 始终属于自定义动态字体。
         /// </summary>
         private Material GetOrCreateCustomTMPMaterial(Material originalMaterial)
         {
             EnsureDynamicTMPMaterialReady();
 
-            if (dynamicTMPFont == null || runtimeTMPAtlas == null)
-                return dynamicTMPFont != null ? dynamicTMPFont.material : null;
+            if (dynamicTMPFont == null)
+                return null;
+
+            Material baseMat = dynamicTMPFont.material;
+            if (runtimeTMPAtlas == null || baseMat == null)
+                return baseMat;
 
             try
             {
-                Material material = dynamicTMPFont.material;
-                if (material == null)
-                    return null;
+                if (originalMaterial == null
+                    || originalMaterial == baseMat
+                    || ownedCustomTMPMaterialIds.Contains(originalMaterial.GetInstanceID()))
+                {
+                    return originalMaterial ?? baseMat;
+                }
 
-                // 每个原始材质名只记录一次，避免日志洪泛。
-                string origName = originalMaterial != null ? originalMaterial.name : "null";
+                Color origFaceColor = GetMaterialColorOrDefault(originalMaterial, "_FaceColor", Color.white);
+                Color origOutlineColor = GetMaterialColorOrDefault(originalMaterial, "_OutlineColor", new Color(0f, 0f, 0f, 0f));
+                float origOutlineWidth = GetMaterialFloatOrDefault(originalMaterial, "_OutlineWidth", 0f);
+                float origOutlineSoftness = GetMaterialFloatOrDefault(originalMaterial, "_OutlineSoftness", 0f);
+                float origFaceDilate = GetMaterialFloatOrDefault(originalMaterial, "_FaceDilate", 0f);
+
+                bool hasCustomFaceColor = ColorDiffersFromWhite(origFaceColor);
+                bool hasOutline = origOutlineWidth > 0.001f && origOutlineColor.a > 0.01f;
+
+                string origName = originalMaterial.name ?? "null";
+                bool isTutorialOverlayOutline = hasOutline
+                    && origName.IndexOf("Tutorial_Outline", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!hasCustomFaceColor && !isTutorialOverlayOutline)
+                {
+                    if (loggedTMPMaterialOriginalNames.Add(origName))
+                    {
+                        Logger.LogInfo(
+                            $"[TTFLoader {PLUGIN_VERSION}][TMP MATERIAL] font='{dynamicTMPFont.name}', " +
+                            $"original='{origName}', cloned=false, " +
+                            $"shader='{(baseMat.shader != null ? baseMat.shader.name : "null")}', " +
+                            $"atlas='{runtimeTMPAtlas.name}'");
+                    }
+                    return baseMat;
+                }
+
+                int origId = originalMaterial.GetInstanceID();
+                Material cached;
+                if (customTMPMaterialByOriginalId.TryGetValue(origId, out cached) && cached != null)
+                    return cached;
+
+                // TMP 的描边一半向外、一半向内扩展；保持 safeFaceDilate >= safeOutlineWidth + 0.03f，
+                // 避免描边向内吃空较细笔画。
+                float safeOutlineWidth = hasOutline ? Mathf.Clamp(origOutlineWidth * 0.45f, 0f, 0.16f) : 0f;
+                float safeOutlineSoftness = hasOutline ? Mathf.Clamp(origOutlineSoftness * 0.3f, 0f, 0.03f) : 0f;
+                float safeFaceDilate = hasOutline
+                    ? Mathf.Clamp(Mathf.Max(origFaceDilate * 0.55f, safeOutlineWidth + 0.03f), 0f, 0.22f)
+                    : Mathf.Clamp(origFaceDilate * 0.15f, -0.05f, 0.05f);
+
+                Material cloned = new Material(baseMat);
+                cloned.name = $"{baseMat.name} [{origName}]";
+                cloned.hideFlags = HideFlags.HideAndDontSave;
+
+                SetMaterialColorIfPresent(cloned, "_FaceColor", origFaceColor);
+                SetMaterialColorIfPresent(cloned, "_OutlineColor", hasOutline ? origOutlineColor : new Color(0f, 0f, 0f, 0f));
+                SetMaterialFloatIfPresent(cloned, "_OutlineWidth", safeOutlineWidth);
+                SetMaterialFloatIfPresent(cloned, "_OutlineSoftness", safeOutlineSoftness);
+                SetMaterialFloatIfPresent(cloned, "_FaceDilate", safeFaceDilate);
+
+                try
+                {
+                    if (safeOutlineWidth > 0.001f)
+                        cloned.EnableKeyword("OUTLINE_ON");
+                    else
+                        cloned.DisableKeyword("OUTLINE_ON");
+                }
+                catch { }
+
+                try { TMPro.ShaderUtilities.UpdateShaderRatios(cloned); } catch { }
+
+                customTMPMaterialByOriginalId[origId] = cloned;
+                ownedCustomTMPMaterialIds.Add(cloned.GetInstanceID());
+
                 if (loggedTMPMaterialOriginalNames.Add(origName))
                 {
                     Logger.LogInfo(
                         $"[TTFLoader {PLUGIN_VERSION}][TMP MATERIAL] font='{dynamicTMPFont.name}', " +
-                        $"original='{origName}', " +
-                        $"shader='{(material.shader != null ? material.shader.name : "null")}', " +
-                        $"atlas='{runtimeTMPAtlas.name}', cleanOutline=true, cleanUnderlay=true");
+                        $"original='{origName}', cloned=true, " +
+                        $"faceColor=({origFaceColor.r:F2},{origFaceColor.g:F2},{origFaceColor.b:F2},{origFaceColor.a:F2}), " +
+                        $"outlineColor=({origOutlineColor.r:F2},{origOutlineColor.g:F2},{origOutlineColor.b:F2},{origOutlineColor.a:F2}), " +
+                        $"outlineWidth={safeOutlineWidth:F3}, faceDilate={safeFaceDilate:F3}");
                 }
 
-                return material;
+                return cloned;
             }
             catch (Exception ex)
             {
                 Logger.LogWarning($"[TTFLoader {PLUGIN_VERSION}][TMP MATERIAL] custom font material preparation failed: {ex.Message}");
-                return dynamicTMPFont != null ? dynamicTMPFont.material : null;
+                return baseMat;
             }
         }
 
@@ -2025,6 +2153,8 @@ namespace TTFLoaderMono
         /// </summary>
         private void PrepareDynamicTMPMaterialOnce()
         {
+            ClearCachedCustomTMPMaterials();
+
             if (dynamicTMPFont == null)
                 return;
 
@@ -2238,8 +2368,8 @@ namespace TTFLoaderMono
         // ==============================
         // TMP Material compatibility
         // ==============================
-        // custom font 为主字体。每个 TMP_Text 直接使用 custom FontAsset 自己的材质，不再 Clone 原 KKS Material；
-        // Outline / Underlay 已在 PrepareDynamicTMPMaterialOnce 中清零，Stencil / Mask 参数保持原样。
+        // custom font 为主字体。白色字面材质直接复用无描边母版材质，仅彩色 _FaceColor 材质按需克隆
+        // 并迁移颜色与安全外描边参数；Underlay 保持清零，Stencil / Mask 参数保持原样。
 
         // ========== 核心应用方法（供补丁调用） ==========
 
@@ -2375,9 +2505,22 @@ namespace TTFLoaderMono
                 originalTMPFontByInstanceId[id] = originalFont;
             }
 
+            Material currentMat = text.fontSharedMaterial;
+            bool currentIsOwned = currentMat != null
+                && (currentMat == dynamicTMPFont.material
+                    || ownedCustomTMPMaterialIds.Contains(currentMat.GetInstanceID()));
+
             if (!originalTMPMaterialByInstanceId.TryGetValue(id, out originalMaterial))
             {
-                originalMaterial = text.fontSharedMaterial;
+                if (!currentIsOwned)
+                {
+                    originalMaterial = currentMat;
+                    originalTMPMaterialByInstanceId[id] = originalMaterial;
+                }
+            }
+            else if (!currentIsOwned && currentMat != null && currentMat != originalMaterial)
+            {
+                originalMaterial = currentMat;
                 originalTMPMaterialByInstanceId[id] = originalMaterial;
             }
 
@@ -2390,7 +2533,9 @@ namespace TTFLoaderMono
             if (fontChanged)
                 SetTMPFontWithoutReentry(text, dynamicTMPFont);
 
-            Material desired = GetOrCreateCustomTMPMaterial(originalMaterial);
+            Material desired = originalMaterial != null
+                ? GetOrCreateCustomTMPMaterial(originalMaterial)
+                : (currentIsOwned ? currentMat : GetOrCreateCustomTMPMaterial(null));
             bool materialChanged = desired != null && text.fontSharedMaterial != desired;
             if (materialChanged)
                 text.fontSharedMaterial = desired;
@@ -2527,6 +2672,7 @@ namespace TTFLoaderMono
             originalUIFontByInstanceId.Clear();
             originalTMPFontByInstanceId.Clear();
             originalTMPMaterialByInstanceId.Clear();
+            ClearCachedCustomTMPMaterials();
             loggedUnsupportedUICodePoints.Clear();
             registeredTMPFallbackInstanceIds.Clear();
             tmpU180EProxyCharacters.Clear();

@@ -13,6 +13,7 @@
 - **开箱即用、免装系统字体**：直接读取游戏根目录中的单字体 `.ttf` / `.TTF` 或 `.otf` / `.OTF` 文件，TMP 与 Legacy `UnityEngine.UI.Text` 均无需提前打包 AssetBundle、手动制作 TMP FontAsset 或向系统字体目录安装字体。
 - **全界面覆盖**：同时支持 `UnityEngine.UI.Text` 与 `TextMesh Pro`，并通过 Harmony 监听运行时动态创建、启用与更新的文本。
 - **CJK 动态 Atlas 优化**：针对中日韩大字符集配置 `4096×4096` 运行时动态 SDF Atlas，并自动将游戏原生 TMP 字体注册为逐字 Fallback，尽量避免缺字方框。
+- **TMP 彩色立体字与教程描边精细适配**：常规白色字面材质（主菜单、侧边栏、横幅等）统一复用无描边清洁母版，同时为彩色 `_FaceColor` 立体字及教程插图配文（`Tutorial_Outline*`）按需克隆材质并应用外扩安全描边，消除多层立体字叠影并保证亮底可读性。
 - **紧凑 UI 垂直度量规范化**：自动检测并规范外部 TTF/OTF 过高的 `hhea` 垂直度量（`ascentLine` / `descentLine` / `lineHeight`），防止在固定高度的 `Ellipsis` / `Truncate` 文本框中发生垂直溢出截断。
 - **UI.Text BestFit 与固定高度防越界保护**：通过非侵入式 `GetGenerationSettings` 补丁，为低行高比字体（如 `Arial` / `JKG-M_3`）的 `BestFit` 文本框提供 CJK 安全字号上限与紧凑单行垂直居中保护，并为高行高比自定义字体的非 `BestFit` 固定高度文本框提供行距缩放与 `Truncate` 防裁切保护。
 - **遮罩与裁剪同步**：字体或材质切换后自动同步 `Mask` / `Stencil` / `Clipping` 状态及 `TMP_SubMeshUI` 子网格，保证 `ScrollMask` / `Viewport` 内文字正常裁剪与滚屏。
@@ -63,7 +64,7 @@ KoikatsuSunshine/
 
 ### 1. TextMesh Pro（TMP）渲染与紧凑 UI 适配
 
-- **动态 FontAsset 与材质隔离**：基于 `TMP_FontAsset.CreateFontAsset` 创建动态 SDF 字体资源，使用独立清洁材质并一次性初始化，避免原游戏 Outline / Underlay 参数干扰以及重复初始化导致的 `StencilMaterial` 缓存漂移。
+- **动态 FontAsset 与选择性材质克隆**：基于 `TMP_FontAsset.CreateFontAsset` 创建动态 SDF 字体资源（`4096×4096` Atlas、`sampling=32`、`padding=4`），以自定义字体材质为母版；常规白色字面材质（主菜单、侧边栏与横幅等）统一复用无描边清洁母版，避免原生描边侵蚀细笔画或引发 `StencilMaterial` 缓存漂移；仅对带自定义彩色 `_FaceColor` 的立体字与带描边的教程插图配文材质（名称含 `Tutorial_Outline`）按原材质 ID 缓存克隆并迁移颜色与安全外扩描边参数（保持 `safeFaceDilate >= safeOutlineWidth + 0.03f`，防止描边向内吃空笔画），在插件卸载时统一销毁回收。
 - **垂直度量规范化**：当外部 TTF 的 `(ascentLine - descentLine)` 或 `lineHeight` 超过 `1.05 × pointSize` 时，按原字体的上下比例规范至 `1.00 × pointSize`，与 KKS 原生字体（如 `JKG-M_3`）的垂直度量保持一致，确保固定高度的 `Ellipsis` / `Truncate` 文本正常排版且不触发垂直溢出。
 - **Mask / Stencil 同步**：字体或材质变更时同步刷新 `RecalculateClipping()`、`RecalculateMasking()`、`SetMaterialDirty()` 及子级 `TMP_SubMeshUI`，兼容嵌套 `ScrollMask` 裁剪。
 
@@ -105,7 +106,7 @@ BepInEx/LogOutput.log
 [Info :TTF Font Loader (Mono)] Embedded dynamic UI.Text font loaded without installing system fonts: name=SourceHanSerifSC-Medium, family=Source Han Serif SC Medium, size=16, lineSpacing=22.992, ascent=18.416, descent=-4.576, lineHeightRatio=1.375
 [Info :TTF Font Loader (Mono)] Dynamic UI.Text font ready: SourceHanSerifSC-Medium
 [Info :TTF Font Loader (Mono)] [TTFLoader ...][TMP FACEINFO] normalized 'SourceHanSerifSC-Medium' pointSize=32, ascent=...->..., descent=...->..., lineHeight=...->..., capLine=..., meanLine=...
-[Info :TTF Font Loader (Mono)] Successfully created TMP dynamic font: SourceHanSerifSC-Medium, atlas=4096x4096, sampling=32, padding=3
+[Info :TTF Font Loader (Mono)] Successfully created TMP dynamic font: SourceHanSerifSC-Medium, atlas=4096x4096, sampling=32, padding=4
 [Info :TTF Font Loader (Mono)] Successfully loaded TMP/UI font: SourceHanSerifSC-Medium
 ```
 
