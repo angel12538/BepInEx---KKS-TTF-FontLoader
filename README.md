@@ -2,7 +2,7 @@
 
 一个面向 **Koikatsu Sunshine / KKS（Mono）** 的 BepInEx 自定义字体替换插件。
 
-本项目基于 [you9you/BepInEx-TTFLoaderPlugin](https://github.com/you9you/BepInEx-TTFLoaderPlugin) 的 Mono 版本进行适配与重构，直接加载游戏根目录下的 `.ttf` 字体，统一替换游戏中的 `UnityEngine.UI.Text` 与 TextMesh Pro（TMP）文本，全面兼容中文字体、紧凑裁剪界面以及 XUnity.AutoTranslator。
+本项目基于 [you9you/BepInEx-TTFLoaderPlugin](https://github.com/you9you/BepInEx-TTFLoaderPlugin) 的 Mono 版本进行适配与重构，直接加载游戏根目录下的 `.ttf` / `.otf` 字体，统一替换游戏中的 `UnityEngine.UI.Text` 与 TextMesh Pro（TMP）文本，免装系统字体即可全面兼容中文字体、紧凑裁剪界面以及 XUnity.AutoTranslator。
 
 - **适用环境**：Koikatsu Sunshine（Unity 2019.4 / Mono）、BepInEx 5.x（`.NET Framework 4.7.2`）
 
@@ -10,13 +10,14 @@
 
 ## 核心特性
 
-- **开箱即用**：直接读取游戏根目录中的 `.ttf` / `.TTF` 字体文件，无需提前打包 Unity AssetBundle 或手动制作 TMP FontAsset。
+- **开箱即用、免装系统字体**：直接读取游戏根目录中的单字体 `.ttf` / `.TTF` 或 `.otf` / `.OTF` 文件，TMP 与 Legacy `UnityEngine.UI.Text` 均无需提前打包 AssetBundle、手动制作 TMP FontAsset 或向系统字体目录安装字体。
 - **全界面覆盖**：同时支持 `UnityEngine.UI.Text` 与 `TextMesh Pro`，并通过 Harmony 监听运行时动态创建、启用与更新的文本。
 - **CJK 动态 Atlas 优化**：针对中日韩大字符集配置 `4096×4096` 运行时动态 SDF Atlas，并自动将游戏原生 TMP 字体注册为逐字 Fallback，尽量避免缺字方框。
-- **紧凑 UI 垂直度量规范化**：自动检测并规范外部 TTF 过高的 `hhea` 垂直度量（`ascentLine` / `descentLine` / `lineHeight`），防止在固定高度的 `Ellipsis` / `Truncate` 文本框中发生垂直溢出截断。
+- **紧凑 UI 垂直度量规范化**：自动检测并规范外部 TTF/OTF 过高的 `hhea` 垂直度量（`ascentLine` / `descentLine` / `lineHeight`），防止在固定高度的 `Ellipsis` / `Truncate` 文本框中发生垂直溢出截断。
+- **UI.Text BestFit 与固定高度防越界保护**：通过非侵入式 `GetGenerationSettings` 补丁，为低行高比字体（如 `Arial` / `JKG-M_3`）的 `BestFit` 文本框提供 CJK 安全字号上限与紧凑单行垂直居中保护，并为高行高比自定义字体的非 `BestFit` 固定高度文本框提供行距缩放与 `Truncate` 防裁切保护。
 - **遮罩与裁剪同步**：字体或材质切换后自动同步 `Mask` / `Stencil` / `Clipping` 状态及 `TMP_SubMeshUI` 子网格，保证 `ScrollMask` / `Viewport` 内文字正常裁剪与滚屏。
 - **XUnity.AutoTranslator 深度兼容**：支持动态翻译文本的实时字形补充，绝不改写 `TMP_Text.text`，并通过零宽代理与网格过滤避免末尾 `U+180E` 追踪标记显示为方框。
-- **UI.Text 混合回退**：对 `UnityEngine.UI.Text` 使用独立动态字体，遇到缺失字形时优先逐字回退至原游戏字体，保留正文自定义字体效果。
+- **UI.Text 混合回退**：对 `UnityEngine.UI.Text` 使用独立动态字体，遇到缺失字形时优先采用单行混合 Run 或整段回退至原游戏字体，保留正文自定义字体效果。
 
 ---
 
@@ -33,7 +34,7 @@
 
 ### 3. 放入字体文件
 
-将想使用的 `.ttf`（或 `.TTF`）字体文件放到**游戏根目录**（与 `KoikatsuSunshine.exe` 同级）：
+将想使用的单字体 `.ttf` / `.TTF`（或 `.otf` / `.OTF`）字体文件放到**游戏根目录**（与 `KoikatsuSunshine.exe` 同级）：
 
 ```text
 KoikatsuSunshine/
@@ -45,7 +46,7 @@ KoikatsuSunshine/
 └─ KoikatsuSunshine_Data/
 ```
 
-启动游戏时插件会自动扫描游戏根目录并加载第一个有效的 TTF 字体。建议根目录仅保留一个用于替换的 TTF 文件，避免加载顺序不符合预期。
+启动游戏时插件会自动扫描游戏根目录（优先 `.ttf` / `.TTF`，若无则扫描 `.otf` / `.OTF`）并按名称顺序加载第一个有效字体。建议根目录仅保留一个用于替换的字体文件，避免加载顺序不符合预期。
 
 ### 推荐字体
 
@@ -82,7 +83,10 @@ XUnity.AutoTranslator 翻译文本（保留 U+180E）
 
 ### 3. Legacy `UnityEngine.UI.Text`
 
-插件会临时向当前 Windows 会话注册字体资源以创建真正的动态 `Font`（支持 BestFit 与动态字号，并在退出时自动注销），不永久安装到系统字体目录。当文本包含自定义 TTF 缺失的字符时，自动采用复合回退或单行混合 Run 渲染，仅对缺失字符回退到原游戏字体。
+- **内存封装动态字体（免装系统字体）**：插件会纯托管解析外部单字体 `.ttf` / `.otf` 的 OpenType `head` / `hhea` 垂直度量与 `name` 家族名，在内存中按 Unity `2019.4` 格式封装无压缩 `UnityFS` 动态字体 AssetBundle（`m_ConvertCase = -2`），通过反射调用 `AssetBundle.LoadFromMemory` 加载出真正的动态 `Font` 并立即 `Unload(false)` 释放临时缓冲，无需向 `C:\Windows\Fonts` 安装字体即可支持 `BestFit` 与动态字号。
+- **OS 字体严格门禁回退**：仅当内嵌封装不可用（例如多字体打包的 `.ttc` 集合）时，才回退至系统字体路径；且只允许把真实存在于 `Font.GetOSInstalledFontNames()` 中的原始名称传给 `CreateDynamicFontFromOSFont`，避免 Unity 2019 静默返回 `Arial` 幽灵回退字体（无匹配时自动清理临时注册并跳过替换）。
+- **非侵入式防越界 / 防裁切保护**：通过 `UnityEngine.UI.Text.GetGenerationSettings(Vector2)` 后置补丁（零堆分配、零日志、仅修改返回的 `TextGenerationSettings` 结构体副本，不改动组件属性），在 `BestFit` 遇低行高比字体（`lineHeight / fontSize < 1.38×`）时收紧 `resizeTextMaxSize` 并将紧凑单行框的 `Upper*` 锚点修正为 `Middle*`；在使用高行高比自定义动态字体的非 `BestFit` 固定高度文本框中，按原字体行高比缩放 `lineSpacing` 并在 `Truncate` 溢出时下调 `fontSize`。
+- **缺字回退**：内嵌字体遇到缺失字形时跳过系统复合字体链，自动走单行混合 Run 渲染或整段回退至原游戏字体，避免出现缺字方框。
 
 ---
 
@@ -98,7 +102,8 @@ BepInEx/LogOutput.log
 
 ```text
 [Info :TTF Font Loader (Mono)] Plugin TTF Font Loader (Mono) is loaded!
-[Info :TTF Font Loader (Mono)] Dynamic UI.Text font ready: ...
+[Info :TTF Font Loader (Mono)] Embedded dynamic UI.Text font loaded without installing system fonts: name=SourceHanSerifSC-Medium, family=Source Han Serif SC Medium, size=16, lineSpacing=22.992, ascent=18.416, descent=-4.576, lineHeightRatio=1.375
+[Info :TTF Font Loader (Mono)] Dynamic UI.Text font ready: SourceHanSerifSC-Medium
 [Info :TTF Font Loader (Mono)] [TTFLoader ...][TMP FACEINFO] normalized 'SourceHanSerifSC-Medium' pointSize=32, ascent=...->..., descent=...->..., lineHeight=...->..., capLine=..., meanLine=...
 [Info :TTF Font Loader (Mono)] Successfully created TMP dynamic font: SourceHanSerifSC-Medium, atlas=4096x4096, sampling=32, padding=3
 [Info :TTF Font Loader (Mono)] Successfully loaded TMP/UI font: SourceHanSerifSC-Medium
@@ -119,7 +124,7 @@ dotnet build TTFLoaderMono/TTFLoaderMono.csproj -c Release
 
 ### 依赖说明
 
-项目使用 BepInEx 5.x NuGet 包（`BepInEx.BaseLib 5.4.19`、`BepInEx.PluginInfoProps 2.*`），并在 `TTFLoaderMono/libs/` 中引用游戏对应版本的程序集：
+项目使用 BepInEx 5.x NuGet 包（`BepInEx.BaseLib 5.4.19`），并在 `TTFLoaderMono/libs/` 中引用游戏对应版本的程序集（`UnityEngine.AssetBundle` 通过运行时反射调用，无需额外引用程序集）：
 
 - `UnityEngine.dll`
 - `UnityEngine.CoreModule.dll`
@@ -136,6 +141,7 @@ dotnet build TTFLoaderMono/TTFLoaderMono.csproj -c Release
 1. 主要面向 **Koikatsu Sunshine（Unity 2019.4 / Mono / TMP 1.4.0）** 适配与验证，用于其他 Unity 版本或游戏时不保证兼容。
 2. TMP 1.4.x 不支持多 Atlas 扩展，极端超大字符集仍受单个 `4096×4096` 动态 Atlas 容量上限约束。
 3. 少数使用游戏私有字形、图标字体或特殊自定义 Shader / Material 的文本会通过回退机制保留原字体显示。
+4. 多字体打包的 `.ttc` 集合文件不支持直接内嵌封装为动态 `UI.Text` 字体；如需使用，请先拆分为单字体 `.ttf` / `.otf`，或为所有用户安装至系统字体目录。
 
 ---
 

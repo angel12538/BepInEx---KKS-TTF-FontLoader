@@ -5,6 +5,7 @@ using TextAnchor = textrender::UnityEngine.TextAnchor;
 using TextGenerator = textrender::UnityEngine.TextGenerator;
 using HorizontalWrapMode = textrender::UnityEngine.HorizontalWrapMode;
 using VerticalWrapMode = textrender::UnityEngine.VerticalWrapMode;
+using TextGenerationSettings = textrender::UnityEngine.TextGenerationSettings;
 
 using BepInEx;
 using System;
@@ -28,7 +29,7 @@ namespace TTFLoaderMono
     {
         public const string PLUGIN_GUID = "com.github.angel12538.kks.ttfloader";
         public const string PLUGIN_NAME = "TTF Font Loader (Mono)";
-        public const string PLUGIN_VERSION = "2.2.1";
+        public const string PLUGIN_VERSION = "2.2.2";
 
         private static string fontsDirectory;
         private static TTFLoaderPlugin Instance;
@@ -56,6 +57,14 @@ namespace TTFLoaderMono
 
         // 用于替换 UnityEngine.UI.Text 组件的字体
         private static Font dynamicFont;
+        // dynamicFont 是否来自 Windows 系统字体目录（仅此时允许使用 CreateDynamicFontFromOSFont 组合 fallback）。
+        private static bool dynamicFontFromOS;
+        // dynamicFont 是否由内存 AssetBundle 直接封装外部 TTF/OTF 字节生成（免装系统字体）。
+        private static bool dynamicFontIsEmbedded;
+        // 当前 dynamicFont 的 lineHeight / fontSize 比值，用于固定高度 UI.Text 的防裁切保护。
+        private static float dynamicFontLineHeightRatio;
+        // UI.Text 字体被跳过时的警告只打印一次，避免重复刷日志。
+        private static bool loggedUISkippedDynamicFontWarning;
 
         // 用于替换 TextMesh Pro 文本的字体
         private static TMP_FontAsset dynamicTMPFont;
@@ -360,102 +369,1054 @@ namespace TTFLoaderMono
             return false;
         }
 
+        private static ushort ReadUInt16BE(byte[] data, int offset)
+        {
+            if (data == null || offset < 0 || offset + 2 > data.Length)
+                return 0;
+            return (ushort)((data[offset] << 8) | data[offset + 1]);
+        }
+
+        private static uint ReadUInt32BE(byte[] data, int offset)
+        {
+            if (data == null || offset < 0 || offset + 4 > data.Length)
+                return 0;
+            return ((uint)data[offset] << 24)
+                 | ((uint)data[offset + 1] << 16)
+                 | ((uint)data[offset + 2] << 8)
+                 | data[offset + 3];
+        }
+
+        private static short ReadInt16BE(byte[] data, int offset)
+        {
+            if (data == null || offset < 0 || offset + 2 > data.Length)
+                return 0;
+            return (short)((data[offset] << 8) | data[offset + 1]);
+        }
+
+        /// <summary>
+        /// 纯托管读取单字体 TTF/OTF 的 head/hhea 指标；TTC 集合与异常格式均安全降级返回 false。
+        /// </summary>
+        private static bool TryReadTTFHheaMetrics(
+            byte[] fontBytes,
+            out int unitsPerEm,
+            out int ascender,
+            out int descender,
+            out int lineGap)
+        {
+            unitsPerEm = 0;
+            ascender = 0;
+            descender = 0;
+            lineGap = 0;
+
+            try
+            {
+                if (fontBytes == null || fontBytes.Length < 12)
+                    return false;
+
+                uint sfntVersion = ReadUInt32BE(fontBytes, 0);
+                if (sfntVersion != 0x00010000u && sfntVersion != 0x74727565u && sfntVersion != 0x4F54544Fu)
+                    return false;
+
+                int numTables = ReadUInt16BE(fontBytes, 4);
+                if (numTables < 1 || numTables > 256)
+                    return false;
+                if (12L + (long)numTables * 16L > fontBytes.Length)
+                    return false;
+
+                bool foundHead = false;
+                bool foundHhea = false;
+
+                for (int i = 0; i < numTables; i++)
+                {
+                    int p = 12 + i * 16;
+                    uint offset = ReadUInt32BE(fontBytes, p + 8);
+                    uint length = ReadUInt32BE(fontBytes, p + 12);
+
+                    if (fontBytes[p] == (byte)'h' && fontBytes[p + 1] == (byte)'e'
+                        && fontBytes[p + 2] == (byte)'a' && fontBytes[p + 3] == (byte)'d')
+                    {
+                        if (length >= 20u && (ulong)offset + 20UL <= (ulong)fontBytes.Length)
+                        {
+                            unitsPerEm = ReadUInt16BE(fontBytes, (int)offset + 18);
+                            foundHead = true;
+                        }
+                    }
+                    else if (fontBytes[p] == (byte)'h' && fontBytes[p + 1] == (byte)'h'
+                        && fontBytes[p + 2] == (byte)'e' && fontBytes[p + 3] == (byte)'a')
+                    {
+                        if (length >= 10u && (ulong)offset + 10UL <= (ulong)fontBytes.Length)
+                        {
+                            ascender = ReadInt16BE(fontBytes, (int)offset + 4);
+                            descender = ReadInt16BE(fontBytes, (int)offset + 6);
+                            lineGap = ReadInt16BE(fontBytes, (int)offset + 8);
+                            foundHhea = true;
+                        }
+                    }
+                }
+
+                return foundHead && foundHhea && unitsPerEm > 0 && (ascender - descender + lineGap) > 0;
+            }
+            catch
+            {
+                unitsPerEm = 0;
+                ascender = 0;
+                descender = 0;
+                lineGap = 0;
+                return false;
+            }
+        }
+
+        // 极简定长缓冲区游标，显式控制大小端与 4/8 字节对齐，避免 MemoryStream 扩容导致内存翻倍。
+        private sealed class BundleCursor
+        {
+            private readonly byte[] buffer;
+            private readonly int origin;
+            private int pos;
+
+            public BundleCursor(byte[] buffer, int start = 0)
+            {
+                this.buffer = buffer;
+                this.origin = start;
+                this.pos = start;
+            }
+
+            public int Position
+            {
+                get { return pos; }
+            }
+
+            public int RelativePosition
+            {
+                get { return pos - origin; }
+            }
+
+            public void U8(byte value)
+            {
+                buffer[pos++] = value;
+            }
+
+            public void U16BE(ushort value)
+            {
+                buffer[pos++] = (byte)(value >> 8);
+                buffer[pos++] = (byte)value;
+            }
+
+            public void I16LE(short value)
+            {
+                ushort u = unchecked((ushort)value);
+                buffer[pos++] = (byte)u;
+                buffer[pos++] = (byte)(u >> 8);
+            }
+
+            public void U32BE(uint value)
+            {
+                buffer[pos++] = (byte)(value >> 24);
+                buffer[pos++] = (byte)(value >> 16);
+                buffer[pos++] = (byte)(value >> 8);
+                buffer[pos++] = (byte)value;
+            }
+
+            public void I32BE(int value)
+            {
+                U32BE(unchecked((uint)value));
+            }
+
+            public void I64BE(long value)
+            {
+                ulong u = unchecked((ulong)value);
+                for (int shift = 56; shift >= 0; shift -= 8)
+                    buffer[pos++] = (byte)(u >> shift);
+            }
+
+            public void U32LE(uint value)
+            {
+                buffer[pos++] = (byte)value;
+                buffer[pos++] = (byte)(value >> 8);
+                buffer[pos++] = (byte)(value >> 16);
+                buffer[pos++] = (byte)(value >> 24);
+            }
+
+            public void I32LE(int value)
+            {
+                U32LE(unchecked((uint)value));
+            }
+
+            public void I64LE(long value)
+            {
+                ulong u = unchecked((ulong)value);
+                for (int shift = 0; shift <= 56; shift += 8)
+                    buffer[pos++] = (byte)(u >> shift);
+            }
+
+            public void F32LE(float value)
+            {
+                U32LE(BitConverter.ToUInt32(BitConverter.GetBytes(value), 0));
+            }
+
+            public void Bytes(byte[] data)
+            {
+                if (data == null || data.Length == 0)
+                    return;
+                Buffer.BlockCopy(data, 0, buffer, pos, data.Length);
+                pos += data.Length;
+            }
+
+            public void Pad(int alignment)
+            {
+                int rem = (pos - origin) % alignment;
+                if (rem == 0)
+                    return;
+                int pad = alignment - rem;
+                for (int i = 0; i < pad; i++)
+                    buffer[pos++] = 0;
+            }
+
+            public void StringLE(string value)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
+                I32LE(bytes.Length);
+                Bytes(bytes);
+                Pad(4);
+            }
+
+            public void CString(string value)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
+                Bytes(bytes);
+                U8(0);
+            }
+
+            public void HexBytes(string hex)
+            {
+                for (int i = 0; i + 1 < hex.Length; i += 2)
+                    buffer[pos++] = Convert.ToByte(hex.Substring(i, 2), 16);
+            }
+        }
+
+        private static int AlignUp(int value, int alignment)
+        {
+            return (value + alignment - 1) & ~(alignment - 1);
+        }
+
+        private static int SerializedStringSize(string value)
+        {
+            int byteCount = Encoding.UTF8.GetByteCount(value ?? string.Empty);
+            return 4 + AlignUp(byteCount, 4);
+        }
+
+        /// <summary>
+        /// 在内存中将单字体 TTF/OTF 字节封装为无压缩 UnityFS v6 + SerializedFile v21 AssetBundle，
+        /// 对齐 KKS Unity 2019.4.9f1 的原生动态字体序列化格式（m_ConvertCase = -2）。
+        /// 全程纯 C#、无 Unity 运行时依赖；单次分配最终 byte[]，不使用 MemoryStream。
+        /// </summary>
+        private static byte[] BuildEmbeddedDynamicFontBundle(
+            byte[] fontBytes,
+            string fontName,
+            string primaryFamilyName,
+            float fontSize,
+            float lineSpacing,
+            float ascent,
+            float descent,
+            string cabName,
+            string bundleName,
+            string assetPath,
+            string engineVersion)
+        {
+            if (fontBytes == null || fontBytes.Length == 0)
+                return null;
+
+            fontName = string.IsNullOrEmpty(fontName) ? "EmbeddedDynamicFont" : fontName;
+            cabName = string.IsNullOrEmpty(cabName) ? "CAB-EmbeddedDynamicFont" : cabName;
+            bundleName = string.IsNullOrEmpty(bundleName) ? "ttfloader_font" : bundleName;
+            assetPath = string.IsNullOrEmpty(assetPath) ? "assets/ttfloader/dynamicfont.ttf" : assetPath;
+            engineVersion = string.IsNullOrEmpty(engineVersion) ? "2019.4.9f1" : engineVersion;
+            bool hasFamilyName = !string.IsNullOrEmpty(primaryFamilyName);
+
+            // ---- 1. 精确计算 4 个对象的字节长度 ----
+            // Object 1: AssetBundle (classId 142)
+            int obj1Size = SerializedStringSize(bundleName); // m_Name
+            obj1Size += 4 + 3 * 12; // m_PreloadTable: count + 3 * (fileID + pathID)
+            obj1Size += 4 + SerializedStringSize(assetPath) + 20; // m_Container: key + value
+            obj1Size += 20; // m_MainAsset
+            obj1Size += 4; // m_RuntimeCompatibility
+            obj1Size += SerializedStringSize(bundleName); // m_AssetBundleName
+            obj1Size += 4; // m_Dependencies
+            obj1Size += 4; // m_IsStreamedSceneAssetBundle (byte + 3 pad)
+            obj1Size += 4; // m_ExplicitDataLayout
+            obj1Size += 4; // m_PathFlags
+            obj1Size += 4; // m_SceneHashes
+
+            // Object 2: Texture2D (classId 28)，固定 108 字节
+            int obj2Size = 16 // "Font Texture"
+                + 4 + 4 + 4 * 4 + 4 + 4 + 4 + 4 + 4 + 6 * 4 + 2 * 4 + 4 + 3 * 4;
+
+            // Object 3: Material (classId 21)，固定 136 字节
+            int obj3Size = 20 // "Font Material"
+                + 12 // m_Shader
+                + 4 + 4 + 4 + 4 // m_ShaderKeywords, m_LightmapFlags, instancing flags, m_CustomRenderQueue
+                + 4 + 4 // stringTagMap, disabledShaderPasses
+                + 4 + 12 + 12 + 8 + 8 // m_SavedProperties.m_TexEnvs: count + "_MainTex" + PPtr + Scale + Offset
+                + 4 + 4 + 12 + 16; // m_Floats, m_Colors: count + "_Color" + RGBA
+
+            // Object 4: Font (classId 128)
+            int obj4Size = SerializedStringSize(fontName)
+                + 4 + 12 + 4 + 12 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 // 含 m_PixelScale 共 8 个 4 字节字段
+                + 4 + AlignUp(fontBytes.Length, 4) // m_FontData
+                + 4 + 4 + 4
+                + 4 + (hasFamilyName ? SerializedStringSize(primaryFamilyName) : 0)
+                + 4 + 4 + 1 + 1;
+
+            // ---- 2. 精确计算 SerializedFile v21 元数据长度 ----
+            int metaSize = Encoding.UTF8.GetByteCount(engineVersion) + 1; // CString(engineVersion)
+            metaSize += 4; // targetPlatform
+            metaSize += 1; // enableTypeTree
+            metaSize += 4; // types count
+            metaSize += 4 * (4 + 1 + 2 + 16); // 4 * SerializedType
+            metaSize += 4; // objects count
+            for (int i = 0; i < 4; i++)
+            {
+                metaSize = AlignUp(metaSize, 4); // 每条对象记录前对齐到 4 字节
+                metaSize += 8 + 4 + 4 + 4; // pathID, byteStart, byteSize, typeIndex
+            }
+            metaSize += 4; // scriptTypes count
+            metaSize += 4; // externals count
+            metaSize += 1 + 16 + 4 + Encoding.UTF8.GetByteCount("Library/unity default resources") + 1;
+            metaSize += 4; // refTypes count
+            metaSize += 1; // userInformation
+
+            int headerSize = 8 + 4 + 6 + (Encoding.UTF8.GetByteCount(engineVersion) + 1) + 8 + 4 + 4 + 4;
+            int blocksInfoLen = 16 + 4 + (4 + 4 + 2) + 4 + (8 + 8 + 4 + Encoding.UTF8.GetByteCount(cabName) + 1);
+            int sfStart = headerSize + blocksInfoLen;
+            int dataOffset = Math.Max(4096, AlignUp(20 + metaSize, 16));
+
+            int[] objSizes = new int[] { obj1Size, obj2Size, obj3Size, obj4Size };
+            int[] objStarts = new int[4];
+            int dataBlobSize = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                dataBlobSize = AlignUp(dataBlobSize, 8);
+                objStarts[i] = dataBlobSize;
+                dataBlobSize += objSizes[i];
+            }
+
+            int sfSize = dataOffset + dataBlobSize;
+
+            // ---- 3. 精确计算 UnityFS v6 外壳长度并一次性分配 ----
+            int totalBundleSize = headerSize + blocksInfoLen + sfSize;
+            byte[] bundle = new byte[totalBundleSize];
+
+            // ---- 4. 写入 SerializedFile 数据区（4 个对象，相对 dataOffset 8 字节对齐） ----
+            var data = new BundleCursor(bundle, sfStart + dataOffset);
+
+            // Object 1: AssetBundle (pathID = 1, typeIndex = 0)
+            data.StringLE(bundleName); // m_Name
+            data.I32LE(3); // m_PreloadTable
+            data.I32LE(0); data.I64LE(2L);
+            data.I32LE(0); data.I64LE(3L);
+            data.I32LE(0); data.I64LE(4L);
+            data.I32LE(1); // m_Container
+            data.StringLE(assetPath);
+            data.I32LE(0); data.I32LE(3); data.I32LE(0); data.I64LE(4L);
+            data.I32LE(0); data.I32LE(3); data.I32LE(0); data.I64LE(4L); // m_MainAsset
+            data.U32LE(1u); // m_RuntimeCompatibility
+            data.StringLE(bundleName); // m_AssetBundleName
+            data.I32LE(0); // m_Dependencies
+            data.U8(0); data.Pad(4); // m_IsStreamedSceneAssetBundle
+            data.I32LE(0); // m_ExplicitDataLayout
+            data.I32LE(0); // m_PathFlags
+            data.I32LE(0); // m_SceneHashes
+
+            data.Pad(8); // Object 2: Texture2D (pathID = 2, typeIndex = 1)
+            data.StringLE("Font Texture");
+            data.I32LE(4); // m_ForcedFallbackFormat
+            data.U8(0); data.Pad(4); // m_DownscaleFallback
+            data.I32LE(0); // m_Width
+            data.I32LE(0); // m_Height
+            data.I32LE(0); // m_CompleteImageSize
+            data.I32LE(4); // m_TextureFormat
+            data.I32LE(1); // m_MipCount
+            data.U8(0); data.U8(0); data.U8(0); data.U8(0); // flags
+            data.I32LE(0); // m_StreamingMipmapsPriority
+            data.I32LE(0); // m_ImageCount
+            data.I32LE(2); // m_TextureDimension
+            data.I32LE(1); data.I32LE(1); data.F32LE(0f); // m_FilterMode, m_Aniso, m_MipBias
+            data.I32LE(0); data.I32LE(0); data.I32LE(0); // m_WrapU/V/W
+            data.I32LE(0); data.I32LE(0); // m_LightmapFormat, m_ColorSpace
+            data.U32LE(0u); // image data length
+            data.U32LE(0u); data.U32LE(0u); data.U32LE(0u); // m_StreamData: offset, size, path
+
+            data.Pad(8); // Object 3: Material (pathID = 3, typeIndex = 2)
+            data.StringLE("Font Material");
+            data.I32LE(1); data.I64LE(10101L); // m_Shader -> GUI/Text Shader
+            data.U32LE(0u); // m_ShaderKeywords
+            data.U32LE(4u); // m_LightmapFlags
+            data.U8(0); data.U8(0); data.Pad(4); // m_EnableInstancingVariants, m_DoubleSidedGI
+            data.I32LE(-1); // m_CustomRenderQueue
+            data.U32LE(0u); // stringTagMap
+            data.U32LE(0u); // disabledShaderPasses
+            data.U32LE(1u); // m_SavedProperties.m_TexEnvs
+            data.StringLE("_MainTex");
+            data.I32LE(0); data.I64LE(2L); // m_Texture
+            data.F32LE(1f); data.F32LE(1f); // m_Scale
+            data.F32LE(0f); data.F32LE(0f); // m_Offset
+            data.U32LE(0u); // m_Floats
+            data.U32LE(1u); // m_Colors
+            data.StringLE("_Color");
+            data.F32LE(1f); data.F32LE(1f); data.F32LE(1f); data.F32LE(1f);
+
+            data.Pad(8); // Object 4: Font (pathID = 4, typeIndex = 3)
+            data.StringLE(fontName);
+            data.F32LE(lineSpacing); // m_LineSpacing
+            data.I32LE(0); data.I64LE(3L); // m_DefaultMaterial
+            data.F32LE(fontSize); // m_FontSize
+            data.I32LE(0); data.I64LE(2L); // m_Texture
+            data.I32LE(0); // m_AsciiStartOffset
+            data.F32LE(1f); // m_Tracking
+            data.I32LE(0); // m_CharacterSpacing
+            data.I32LE(1); // m_CharacterPadding
+            data.I32LE(-2); // m_ConvertCase = -2 (Dynamic)
+            data.U32LE(0u); // m_CharacterRects
+            data.U32LE(0u); // m_KerningValues
+            data.F32LE(0.1f); // m_PixelScale
+            data.I32LE(fontBytes.Length); // m_FontData
+            data.Bytes(fontBytes);
+            data.Pad(4);
+            data.F32LE(ascent); // m_Ascent
+            data.F32LE(descent); // m_Descent
+            data.U32LE(0u); // m_DefaultStyle
+            data.U32LE(hasFamilyName ? 1u : 0u); // m_FontNames
+            if (hasFamilyName)
+                data.StringLE(primaryFamilyName);
+            data.U32LE(0u); // m_FallbackFonts
+            data.I32LE(0); // m_FontRenderingMode
+            data.U8(0); // m_UseLegacyBoundsCalculation
+            data.U8(1); // m_ShouldRoundAdvanceValue
+            if (data.RelativePosition != dataBlobSize)
+                return null;
+
+            // ---- 5. 写入 SerializedFile v21 头与元数据（小端） ----
+            var sfHeader = new BundleCursor(bundle, sfStart);
+            sfHeader.U32BE((uint)metaSize);
+            sfHeader.U32BE((uint)sfSize);
+            sfHeader.U32BE(21u);
+            sfHeader.U32BE((uint)dataOffset);
+            sfHeader.U8(0); sfHeader.U8(0); sfHeader.U8(0); sfHeader.U8(0);
+            if (sfHeader.RelativePosition != 20)
+                return null;
+
+            var meta = new BundleCursor(bundle, sfStart + 20);
+            meta.CString(engineVersion);
+            meta.I32LE(19); // targetPlatform = Win64
+            meta.U8(0); // enableTypeTree = false
+            meta.I32LE(4); // types count
+            meta.I32LE(142); meta.U8(0); meta.I16LE(-1); meta.HexBytes("97da5f4688e45a57c8b42d4f42497297");
+            meta.I32LE(28);  meta.U8(0); meta.I16LE(-1); meta.HexBytes("512dc6156c2d621c9f03b4db6490f569");
+            meta.I32LE(21);  meta.U8(0); meta.I16LE(-1); meta.HexBytes("d871346d990bbc294d02f4c366bf1b6d");
+            meta.I32LE(128); meta.U8(0); meta.I16LE(-1); meta.HexBytes("6a15532222689268bc8a148f4e84e7ab");
+            meta.I32LE(4); // objects count
+            for (int i = 0; i < 4; i++)
+            {
+                meta.Pad(4);
+                meta.I64LE(i + 1L); // pathID
+                meta.U32LE((uint)objStarts[i]); // byteStart (相对 dataOffset，8 字节对齐)
+                meta.U32LE((uint)objSizes[i]); // byteSize
+                meta.I32LE(i); // typeIndex
+            }
+            meta.I32LE(0); // scriptTypes count
+            meta.I32LE(1); // externals count
+            meta.U8(0); // tempEmpty = ""
+            meta.HexBytes("00000000000000000e00000000000000"); // guid
+            meta.I32LE(0); // type
+            meta.CString("Library/unity default resources");
+            meta.I32LE(0); // refTypes count
+            meta.U8(0); // userInformation = ""
+            if (meta.RelativePosition != metaSize)
+                return null;
+
+            // ---- 6. 写入 UnityFS v6 头与 blocksInfo（大端） ----
+            var fs = new BundleCursor(bundle, 0);
+            fs.CString("UnityFS");
+            fs.U32BE(6u);
+            fs.CString("5.x.x");
+            fs.CString(engineVersion);
+            fs.I64BE(totalBundleSize);
+            fs.U32BE((uint)blocksInfoLen); // compressedBlocksInfoSize
+            fs.U32BE((uint)blocksInfoLen); // uncompressedBlocksInfoSize
+            fs.U32BE(0x40u); // flags: BlocksAndDirectoryInfoCombined
+            if (fs.RelativePosition != headerSize)
+                return null;
+
+            var blocksInfo = new BundleCursor(bundle, headerSize);
+            for (int i = 0; i < 16; i++)
+                blocksInfo.U8(0); // uncompressedDataHash
+            blocksInfo.I32BE(1); // blocksCount
+            blocksInfo.U32BE((uint)sfSize); // uncompSize
+            blocksInfo.U32BE((uint)sfSize); // compSize
+            blocksInfo.U16BE(0x0040); // flags: uncompressed
+            blocksInfo.I32BE(1); // nodesCount
+            blocksInfo.I64BE(0L); // offset
+            blocksInfo.I64BE(sfSize); // size
+            blocksInfo.U32BE(4u); // flags
+            blocksInfo.CString(cabName);
+            if (blocksInfo.RelativePosition != blocksInfoLen)
+                return null;
+
+            return bundle;
+        }
+
+        private static int ReadStreamExact(Stream stream, byte[] buffer, int count)
+        {
+            int total = 0;
+            while (total < count)
+            {
+                int n = stream.Read(buffer, total, count - total);
+                if (n <= 0)
+                    break;
+                total += n;
+            }
+            return total;
+        }
+
+        private static string DecodeTTFNameString(byte[] data, int offset, int length, int platformId)
+        {
+            if (data == null || length <= 0 || offset < 0 || offset + length > data.Length)
+                return string.Empty;
+
+            var sb = new StringBuilder(length);
+            if (platformId == 1)
+            {
+                // Mac Roman：按 ASCII / Latin1 单字节解码。
+                for (int i = 0; i < length; i++)
+                {
+                    byte b = data[offset + i];
+                    if (b == 0)
+                        break;
+                    sb.Append((char)b);
+                }
+            }
+            else
+            {
+                // Windows / Unicode：UTF-16BE。
+                int charCount = length / 2;
+                for (int i = 0; i < charCount; i++)
+                {
+                    int hi = data[offset + i * 2];
+                    int lo = data[offset + i * 2 + 1];
+                    char ch = (char)((hi << 8) | lo);
+                    if (ch == '\0')
+                        break;
+                    sb.Append(ch);
+                }
+            }
+
+            return sb.ToString().Trim();
+        }
+
+        /// <summary>
+        /// 纯托管解析 OpenType / TrueType `name` 表，提取 Family(1) / Typographic Family(16) / Full Name(4)。
+        /// 兼容单字体 TTF/OTF 与 ttcf TTC 集合；任何格式异常都安全降级，不抛未捕获异常。
+        /// 优先级：Windows/Unicode 英文(0x0409) > Windows/Unicode 其他语言 > Mac Roman(1/0)。
+        /// </summary>
+        private static List<string> ReadTTFFamilyNames(string ttfPath)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrEmpty(ttfPath))
+                return result;
+
+            try
+            {
+                if (!File.Exists(ttfPath))
+                    return result;
+
+                using (var fs = new FileStream(ttfPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    if (fs.Length < 12)
+                        return result;
+
+                    var header = new byte[12];
+                    if (ReadStreamExact(fs, header, 12) < 12)
+                        return result;
+
+                    var fontOffsets = new List<uint>();
+                    if (header[0] == (byte)'t' && header[1] == (byte)'t' && header[2] == (byte)'c' && header[3] == (byte)'f')
+                    {
+                        // ttcf: tag(4) + version(4) + numFonts(4) + offsets[numFonts]
+                        uint numFonts = ReadUInt32BE(header, 8);
+                        if (numFonts > 64)
+                            numFonts = 64;
+
+                        var offsetBuf = new byte[4];
+                        for (uint i = 0; i < numFonts; i++)
+                        {
+                            if (ReadStreamExact(fs, offsetBuf, 4) < 4)
+                                break;
+                            fontOffsets.Add(ReadUInt32BE(offsetBuf, 0));
+                        }
+                    }
+                    else
+                    {
+                        fontOffsets.Add(0);
+                    }
+
+                    foreach (uint fontOffset in fontOffsets)
+                    {
+                        try
+                        {
+                            if ((ulong)fontOffset + 12UL > (ulong)fs.Length)
+                                continue;
+
+                            fs.Position = fontOffset;
+                            var sfntHeader = new byte[12];
+                            if (ReadStreamExact(fs, sfntHeader, 12) < 12)
+                                continue;
+
+                            int numTables = ReadUInt16BE(sfntHeader, 4);
+                            if (numTables <= 0 || numTables > 256)
+                                continue;
+
+                            var tableDir = new byte[numTables * 16];
+                            if (ReadStreamExact(fs, tableDir, tableDir.Length) < tableDir.Length)
+                                continue;
+
+                            long nameTableOffset = -1;
+                            long nameTableLength = 0;
+                            for (int t = 0; t < numTables; t++)
+                            {
+                                int basePos = t * 16;
+                                if (tableDir[basePos] == (byte)'n' && tableDir[basePos + 1] == (byte)'a'
+                                    && tableDir[basePos + 2] == (byte)'m' && tableDir[basePos + 3] == (byte)'e')
+                                {
+                                    uint off = ReadUInt32BE(tableDir, basePos + 8);
+                                    uint len = ReadUInt32BE(tableDir, basePos + 12);
+                                    if (len > 0 && (ulong)off + (ulong)len <= (ulong)fs.Length)
+                                    {
+                                        nameTableOffset = off;
+                                        nameTableLength = len;
+                                    }
+                                    break;
+                                }
+                            }
+
+                            if (nameTableOffset < 0 || nameTableLength < 6)
+                                continue;
+
+                            // 限制单表读取上限，避免损坏文件导致大内存分配。
+                            const int MaxNameTableBytes = 4 * 1024 * 1024;
+                            if (nameTableLength > MaxNameTableBytes)
+                                nameTableLength = MaxNameTableBytes;
+
+                            var nameTable = new byte[(int)nameTableLength];
+                            fs.Position = nameTableOffset;
+                            int read = ReadStreamExact(fs, nameTable, nameTable.Length);
+                            if (read < 6)
+                                continue;
+
+                            int count = ReadUInt16BE(nameTable, 2);
+                            int stringOffset = ReadUInt16BE(nameTable, 4);
+                            if (count <= 0 || 6 + count * 12 > read)
+                                continue;
+
+                            int[] nameIdOrder = { 1, 16, 4 };
+                            for (int priority = 0; priority < 3; priority++)
+                            {
+                                for (int nIdx = 0; nIdx < nameIdOrder.Length; nIdx++)
+                                {
+                                    int targetNameId = nameIdOrder[nIdx];
+                                    for (int r = 0; r < count; r++)
+                                    {
+                                        int rec = 6 + r * 12;
+                                        int platformId = ReadUInt16BE(nameTable, rec);
+                                        int encodingId = ReadUInt16BE(nameTable, rec + 2);
+                                        int languageId = ReadUInt16BE(nameTable, rec + 4);
+                                        int nameId = ReadUInt16BE(nameTable, rec + 6);
+                                        int length = ReadUInt16BE(nameTable, rec + 8);
+                                        int strOffset = ReadUInt16BE(nameTable, rec + 10);
+
+                                        if (nameId != targetNameId || length <= 0)
+                                            continue;
+
+                                        bool match;
+                                        if (priority == 0)
+                                            match = (platformId == 3 || platformId == 0) && languageId == 0x0409;
+                                        else if (priority == 1)
+                                            match = (platformId == 3 || platformId == 0) && languageId != 0x0409;
+                                        else
+                                            match = platformId == 1 && encodingId == 0;
+
+                                        if (!match)
+                                            continue;
+
+                                        int absOffset = stringOffset + strOffset;
+                                        if (absOffset < 0 || absOffset + length > read)
+                                            continue;
+
+                                        string decoded = DecodeTTFNameString(nameTable, absOffset, length, platformId);
+                                        if (!string.IsNullOrWhiteSpace(decoded))
+                                            AddCandidate(result, decoded);
+                                    }
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // 单个字体解析失败不影响集合内其他字体。
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 安全降级：返回已解析到的名称或空列表。
+            }
+
+            return result;
+        }
+
+        private static void DestroyEmbeddedFontObject(Font font)
+        {
+            if (font == null)
+                return;
+            try
+            {
+                Material mat = font.material;
+                Texture tex = mat != null ? mat.mainTexture : null;
+                if (tex != null)
+                    UnityEngine.Object.Destroy(tex);
+                if (mat != null)
+                    UnityEngine.Object.Destroy(mat);
+                UnityEngine.Object.Destroy(font);
+            }
+            catch
+            {
+                // 销毁失败不应影响上层回退流程。
+            }
+        }
+
+        /// <summary>
+        /// 在内存中把外部单字体 TTF/OTF 字节封装为 UnityFS AssetBundle，加载出真正的 dynamic Font，
+        /// 使 Legacy UI.Text 无需向系统安装字体即可渲染任意外部字体。
+        /// 仅 UnityEngine.AssetBundle 通过反射调用，零新增程序集依赖。
+        /// </summary>
+        private Font CreateEmbeddedDynamicUIFontFromTTF(string ttfPath, string fontName, List<string> ttfFamilyNames)
+        {
+            try
+            {
+                byte[] fontBytes = File.ReadAllBytes(ttfPath);
+                if (fontBytes.Length < 12)
+                    return null;
+
+                // ttcf (TTC 集合) 不支持单字体动态序列化，交由 OS 字体兜底路径处理。
+                if (fontBytes[0] == (byte)'t' && fontBytes[1] == (byte)'t'
+                    && fontBytes[2] == (byte)'c' && fontBytes[3] == (byte)'f')
+                    return null;
+
+                const float fontSize = 16f;
+                float ascent = 14f;
+                float descent = -3f;
+                float lineSpacing = 20f;
+
+                int unitsPerEm, ascender, descender, lineGap;
+                if (TryReadTTFHheaMetrics(fontBytes, out unitsPerEm, out ascender, out descender, out lineGap))
+                {
+                    ascent = (float)ascender * fontSize / unitsPerEm;
+                    descent = (float)descender * fontSize / unitsPerEm;
+                    lineSpacing = (float)(ascender - descender + lineGap) * fontSize / unitsPerEm;
+                }
+
+                string primaryFamilyName = null;
+                if (ttfFamilyNames != null)
+                {
+                    foreach (string candidate in ttfFamilyNames)
+                    {
+                        if (!string.IsNullOrWhiteSpace(candidate))
+                        {
+                            primaryFamilyName = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (string.IsNullOrWhiteSpace(primaryFamilyName))
+                    primaryFamilyName = fontName;
+
+                string guid = Guid.NewGuid().ToString("N");
+                string cabName = "CAB-" + guid;
+                string bundleName = "ttfloader_font_" + guid.Substring(0, 8);
+                const string assetPath = "assets/ttfloader/dynamicfont.ttf";
+
+                string engineVersion;
+                try
+                {
+                    engineVersion = Application.unityVersion;
+                }
+                catch
+                {
+                    engineVersion = null;
+                }
+                if (string.IsNullOrEmpty(engineVersion))
+                    engineVersion = "2019.4.9f1";
+
+                byte[] bundleBytes = BuildEmbeddedDynamicFontBundle(
+                    fontBytes, fontName, primaryFamilyName,
+                    fontSize, lineSpacing, ascent, descent,
+                    cabName, bundleName, assetPath, engineVersion);
+                if (bundleBytes == null)
+                    return null;
+
+                Type assetBundleType = Type.GetType("UnityEngine.AssetBundle, UnityEngine.AssetBundleModule");
+                if (assetBundleType == null)
+                {
+                    foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+                    {
+                        assetBundleType = asm.GetType("UnityEngine.AssetBundle", false);
+                        if (assetBundleType != null)
+                            break;
+                    }
+                }
+                if (assetBundleType == null)
+                {
+                    Logger.LogWarning("Embedded dynamic font: UnityEngine.AssetBundle type not found via reflection.");
+                    return null;
+                }
+
+                MethodInfo loadFromMemory = assetBundleType.GetMethod("LoadFromMemory", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(byte[]) }, null);
+                MethodInfo loadAsset = assetBundleType.GetMethod("LoadAsset", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string), typeof(Type) }, null);
+                MethodInfo unload = assetBundleType.GetMethod("Unload", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool) }, null);
+                if (loadFromMemory == null || loadAsset == null || unload == null)
+                {
+                    Logger.LogWarning("Embedded dynamic font: required UnityEngine.AssetBundle methods not found via reflection.");
+                    return null;
+                }
+
+                object bundle = null;
+                Font font = null;
+                try
+                {
+                    bundle = loadFromMemory.Invoke(null, new object[] { bundleBytes });
+                    if (bundle == null)
+                    {
+                        Logger.LogWarning("Embedded dynamic font: AssetBundle.LoadFromMemory returned null.");
+                        return null;
+                    }
+
+                    font = loadAsset.Invoke(bundle, new object[] { assetPath, typeof(Font) }) as Font;
+                    if (font != null)
+                    {
+                        Material mat = font.material;
+                        if (mat != null && (mat.shader == null || mat.shader.name == "Hidden/InternalErrorShader"))
+                        {
+                            Shader textShader = Shader.Find("GUI/Text Shader");
+                            if (textShader != null)
+                                mat.shader = textShader;
+                        }
+
+                        const HideFlags keepFlags = HideFlags.DontUnloadUnusedAsset;
+                        font.hideFlags |= keepFlags;
+                        if (mat != null)
+                        {
+                            mat.hideFlags |= keepFlags;
+                            if (mat.mainTexture != null)
+                                mat.mainTexture.hideFlags |= keepFlags;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (bundle != null)
+                    {
+                        try
+                        {
+                            unload.Invoke(bundle, new object[] { false });
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.LogDebug($"Embedded dynamic font: AssetBundle.Unload(false) failed (non-fatal): {ex.Message}");
+                        }
+                    }
+                }
+
+                if (font == null || !font.dynamic)
+                {
+                    Logger.LogWarning("Embedded dynamic font: loaded Font is null or non-dynamic.");
+                    DestroyEmbeddedFontObject(font);
+                    return null;
+                }
+
+                try
+                {
+                    font.RequestCharactersInTexture("A0", 16, (textrender::UnityEngine.FontStyle)0);
+                    Material mat = font.material;
+                    if (mat == null || mat.mainTexture == null)
+                    {
+                        Logger.LogWarning("Embedded dynamic font: font material or main texture is unavailable.");
+                        DestroyEmbeddedFontObject(font);
+                        return null;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogWarning($"Embedded dynamic font: glyph bootstrap failed: {ex.Message}");
+                    DestroyEmbeddedFontObject(font);
+                    return null;
+                }
+
+                font.name = fontName;
+                dynamicFontFromOS = false;
+                dynamicFontIsEmbedded = true;
+                dynamicFontLineHeightRatio = (font.fontSize > 0 && font.lineHeight > 0)
+                    ? ((float)font.lineHeight / (float)font.fontSize)
+                    : (lineSpacing / fontSize);
+                Logger.LogInfo(
+                    $"Embedded dynamic UI.Text font loaded without installing system fonts: name={fontName}, " +
+                    $"family={primaryFamilyName}, size={fontSize}, lineSpacing={lineSpacing}, " +
+                    $"ascent={ascent}, descent={descent}, lineHeightRatio={dynamicFontLineHeightRatio}");
+                return font;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning($"Embedded dynamic UI.Text font failed: {ex.Message}");
+                return null;
+            }
+        }
+
         /// <summary>
         /// 从任意外部 TTF 创建真正的 Unity Dynamic Font，仅供 UnityEngine.UI.Text 使用。
-        /// 不依赖任何固定字体名称：
-        /// 1) 读取 TTF 自己的 family name；
-        /// 2) 临时注册字体；
-        /// 3) 对比注册前后的 Unity OS 字体列表，优先尝试新出现的名称；
-        /// 4) 再用 family name / 文件名做通用匹配。
+        /// 第一优先：内存 AssetBundle 直接封装字体字节（免装系统字体）；
+        /// 回退路径：解析 TTF `name` 表读取 Family / Typographic Family / Full Name，
+        /// 临时注册字体并仅在 Font.GetOSInstalledFontNames() 真实存在的名称中匹配，
+        /// 绝不把未安装名称传给 CreateDynamicFontFromOSFont，避免 Unity 2019 静默返回幽灵回退字体。
         /// </summary>
         private Font CreateDynamicUIFontFromTTF(string ttfPath, string fontName)
         {
             string familyName = ReadFontFamilyName(ttfPath);
+            List<string> ttfFamilyNames = ReadTTFFamilyNames(ttfPath);
             string readableFileName = MakeReadableFileName(fontName);
             string strippedFileName = StripGenericStyleSuffixes(fontName);
+
+            Font embeddedFont = CreateEmbeddedDynamicUIFontFromTTF(ttfPath, fontName, ttfFamilyNames);
+            if (embeddedFont != null)
+                return embeddedFont;
 
             // 记录注册前 Unity 已经能看到的字体，用于注册后自动识别“新出现的字体名”。
             HashSet<string> beforeRegistration = GetOSFontNamesSafe();
 
-            if (!RegisterFontForDynamicUI(ttfPath))
-                return null;
+            RegisterFontForDynamicUI(ttfPath);
 
-            var candidates = new List<string>();
+            var rawCandidates = new List<string>();
+            if (ttfFamilyNames != null)
+            {
+                foreach (string ttfName in ttfFamilyNames)
+                    AddCandidate(rawCandidates, ttfName);
+            }
+            AddCandidate(rawCandidates, familyName);
+            AddCandidate(rawCandidates, readableFileName);
+            AddCandidate(rawCandidates, strippedFileName);
+            AddCandidate(rawCandidates, fontName);
 
+            string[] installed = null;
             try
             {
-                string[] installed = Font.GetOSInstalledFontNames();
-                if (installed != null)
-                {
-                    // 注册后新出现的名称优先级最高，通常就是当前 TTF 在 Unity/Windows 中的真实名称。
-                    foreach (string osName in installed)
-                    {
-                        if (string.IsNullOrWhiteSpace(osName))
-                            continue;
-
-                        if (!beforeRegistration.Contains(osName))
-                            AddCandidate(candidates, osName);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.LogDebug($"GetOSInstalledFontNames(new-name scan) failed (non-fatal): {ex.Message}");
-            }
-
-            // TTF 内部 family name 是跨字体最稳定的通用候选。
-            AddCandidate(candidates, familyName);
-
-            // 通用文件名候选，不包含任何字体品牌特判。
-            AddCandidate(candidates, readableFileName);
-            AddCandidate(candidates, strippedFileName);
-            AddCandidate(candidates, fontName);
-
-            try
-            {
-                string[] installed = Font.GetOSInstalledFontNames();
-                if (installed != null)
-                {
-                    // 如果字体本来就已经安装，则不会“新出现”，再通过通用名称匹配补充候选。
-                    foreach (string osName in installed)
-                    {
-                        if (GenericNameMatches(osName, familyName, fontName, strippedFileName))
-                            AddCandidate(candidates, osName);
-                    }
-                }
+                installed = Font.GetOSInstalledFontNames();
             }
             catch (Exception ex)
             {
                 Logger.LogDebug($"GetOSInstalledFontNames failed (non-fatal): {ex.Message}");
             }
 
-            Logger.LogInfo($"Dynamic UI.Text candidate count: {candidates.Count}");
+            // 严格校验门禁：只有真实存在于 installed 中的原始字符串才允许进入 CreateDynamicFontFromOSFont。
+            var matchedOSCandidates = new List<string>();
+            var installedMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (string candidate in candidates)
+            if (installed != null)
+            {
+                foreach (string osName in installed)
+                {
+                    if (string.IsNullOrWhiteSpace(osName))
+                        continue;
+                    if (!installedMap.ContainsKey(osName))
+                        installedMap[osName] = osName;
+
+                    // 1) 注册后新出现的名称优先级最高，通常就是当前 TTF 在 Unity/Windows 中的真实名称。
+                    if (!beforeRegistration.Contains(osName))
+                        AddCandidate(matchedOSCandidates, osName);
+                }
+
+                // 2) rawCandidates 在真实已安装列表中的精确匹配（忽略大小写），统一使用 OS 原始字符串。
+                foreach (string cand in rawCandidates)
+                {
+                    if (string.IsNullOrEmpty(cand))
+                        continue;
+                    string osName;
+                    if (installedMap.TryGetValue(cand, out osName))
+                        AddCandidate(matchedOSCandidates, osName);
+                }
+
+                // 3) 对 TTF 内部 family name / 文件名等有效候选做通用模糊匹配。
+                var fuzzyCandidates = new List<string>();
+                if (ttfFamilyNames != null)
+                {
+                    foreach (string ttfName in ttfFamilyNames)
+                        AddCandidate(fuzzyCandidates, ttfName);
+                }
+                AddCandidate(fuzzyCandidates, familyName);
+
+                foreach (string osName in installed)
+                {
+                    if (string.IsNullOrWhiteSpace(osName))
+                        continue;
+                    for (int i = 0; i < fuzzyCandidates.Count; i++)
+                    {
+                        if (GenericNameMatches(osName, fuzzyCandidates[i], fontName, strippedFileName))
+                        {
+                            AddCandidate(matchedOSCandidates, osName);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            Logger.LogInfo($"Dynamic UI.Text matched OS candidates: {matchedOSCandidates.Count} (raw candidates: {rawCandidates.Count})");
+
+            foreach (string osName in matchedOSCandidates)
             {
                 try
                 {
-                    Font font = Font.CreateDynamicFontFromOSFont(candidate, 16);
+                    Font font = Font.CreateDynamicFontFromOSFont(osName, 16);
                     if (font != null && font.dynamic)
                     {
-                        font.name = candidate;
-                        Logger.LogInfo($"Successfully created Dynamic UI.Text font: {candidate}");
+                        font.name = osName;
+                        dynamicFontFromOS = true;
+                        dynamicFontIsEmbedded = false;
+                        dynamicFontLineHeightRatio = (font.fontSize > 0 && font.lineHeight > 0)
+                            ? ((float)font.lineHeight / (float)font.fontSize)
+                            : 0f;
+                        Logger.LogInfo($"Successfully created Dynamic UI.Text font: {osName}");
                         return font;
                     }
 
                     if (font != null)
                     {
-                        Logger.LogWarning($"Unity returned a non-dynamic UI font for candidate: {candidate}");
+                        Logger.LogWarning($"Unity returned a non-dynamic UI font for candidate: {osName}");
                         UnityEngine.Object.Destroy(font);
                     }
                 }
                 catch (Exception ex)
                 {
-                    Logger.LogDebug($"Dynamic UI font candidate failed [{candidate}]: {ex.Message}");
+                    Logger.LogDebug($"Dynamic UI font candidate failed [{osName}]: {ex.Message}");
                 }
             }
 
-            Logger.LogError($"Unable to create a true Dynamic Font for UI.Text from TTF: {Path.GetFileName(ttfPath)}. UI.Text replacement will be skipped to preserve BestFit / runtime font-size behavior.");
+            // 没有任何真实 OS 字体匹配成功：清理临时 GDI 注册，避免留下无效注册。
+            UnregisterDynamicUIFont();
+
+            if (!loggedUISkippedDynamicFontWarning)
+            {
+                loggedUISkippedDynamicFontWarning = true;
+                Logger.LogWarning(
+                    "Unity 2019 的 UI.Text 仅索引系统字体目录 C:\\Windows\\Fonts 中为所有用户安装的字体；当前 TTF 未出现在 " +
+                    "Font.GetOSInstalledFontNames() 中，已跳过 UI.Text 字体替换以避免静默回退到 Arial。" +
+                    "TMP 字体替换与 UI.Text BestFit 安全保护仍保持生效。");
+            }
+
             return null;
         }
 
@@ -611,6 +1572,11 @@ namespace TTFLoaderMono
         /// </summary>
         private Font TryGetCompositeDynamicUIFont(Font originalFont)
         {
+            // 内存 AssetBundle 加载的 dynamicFont 并未注册到 C:\Windows\Fonts，
+            // 绝不能把它的名称传给 CreateDynamicFontFromOSFont（会静默回退 Arial）。
+            if (!dynamicFontFromOS)
+                return null;
+
             if (dynamicFont == null || !dynamicFont.dynamic || originalFont == null)
                 return null;
 
@@ -1573,6 +2539,30 @@ namespace TTFLoaderMono
             runtimeTMPAtlas = null;
             knownPresentUIChars.Clear();
             knownPresentTMPChars.Clear();
+            dynamicFontLineHeightRatio = 0f;
+            loggedUISkippedDynamicFontWarning = false;
+
+            if (dynamicFontIsEmbedded && dynamicFont != null)
+            {
+                try
+                {
+                    Font fontToDestroy = dynamicFont;
+                    Material matToDestroy = fontToDestroy.material;
+                    Texture texToDestroy = matToDestroy != null ? matToDestroy.mainTexture : null;
+                    dynamicFont = null;
+                    if (texToDestroy != null)
+                        UnityEngine.Object.Destroy(texToDestroy);
+                    if (matToDestroy != null)
+                        UnityEngine.Object.Destroy(matToDestroy);
+                    UnityEngine.Object.Destroy(fontToDestroy);
+                }
+                catch
+                {
+                    dynamicFont = null;
+                }
+            }
+            dynamicFontFromOS = false;
+            dynamicFontIsEmbedded = false;
         }
 
         private Coroutine pendingSceneApplyCoroutine;
@@ -1712,24 +2702,55 @@ namespace TTFLoaderMono
 
         // ========== 字体加载方法 ==========
 
+        /// <summary>
+        /// 按 .ttf -> .TTF -> .otf -> .OTF 顺序查找字体文件。
+        /// </summary>
+        private static string FindFontFilePath(string fontName)
+        {
+            if (string.IsNullOrEmpty(fontName) || string.IsNullOrEmpty(fontsDirectory))
+                return null;
+
+            string[] extensions = new string[] { ".ttf", ".TTF", ".otf", ".OTF" };
+            for (int i = 0; i < extensions.Length; i++)
+            {
+                string candidate = Path.Combine(fontsDirectory, fontName + extensions[i]);
+                if (File.Exists(candidate))
+                    return candidate;
+            }
+            return null;
+        }
+
         private void LoadDefaultFontFromDirectory()
         {
             try
             {
-                // 获取所有 .ttf 或 .TTF 文件（仅在顶层目录查找）
-                string[] fontFiles = Directory.GetFiles(fontsDirectory, "*.ttf", SearchOption.TopDirectoryOnly);
-                if (fontFiles.Length == 0)
+                // 优先扫描 .ttf / .TTF；若为空再扫描 .otf / .OTF（仅顶层目录）。
+                // Windows 文件系统大小写不敏感，去重并做确定性排序。
+                var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string pattern in new string[] { "*.ttf", "*.TTF" })
                 {
-                    fontFiles = Directory.GetFiles(fontsDirectory, "*.TTF", SearchOption.TopDirectoryOnly);
+                    foreach (string path in Directory.GetFiles(fontsDirectory, pattern, SearchOption.TopDirectoryOnly))
+                        candidates.Add(path);
+                }
+                if (candidates.Count == 0)
+                {
+                    foreach (string pattern in new string[] { "*.otf", "*.OTF" })
+                    {
+                        foreach (string path in Directory.GetFiles(fontsDirectory, pattern, SearchOption.TopDirectoryOnly))
+                            candidates.Add(path);
+                    }
                 }
 
-                if (fontFiles.Length == 0)
+                if (candidates.Count == 0)
                 {
-                    Logger.LogWarning("No TTF font files found in the Fonts directory.");
+                    Logger.LogWarning("No TTF/OTF font files found in the Fonts directory.");
                     return;
                 }
 
-                foreach (string ttfPath in fontFiles)
+                var ordered = new List<string>(candidates);
+                ordered.Sort(StringComparer.OrdinalIgnoreCase);
+
+                foreach (string ttfPath in ordered)
                 {
                     string fontName = Path.GetFileNameWithoutExtension(ttfPath);
                     var customFont = LoadTMPTTF(fontName); // 尝试加载并创建 TMP_FontAsset
@@ -1768,11 +2789,8 @@ namespace TTFLoaderMono
         /// <returns>Unity Font 对象</returns>
         public Font LoadTTF(string fontName, bool dynamic = false)
         {
-            string ttfPath = Path.Combine(fontsDirectory, fontName + ".ttf");
-            if (!File.Exists(ttfPath))
-                ttfPath = Path.Combine(fontsDirectory, fontName + ".TTF");
-
-            if (!File.Exists(ttfPath))
+            string ttfPath = FindFontFilePath(fontName);
+            if (ttfPath == null)
             {
                 Logger.LogError($"TTF file not found: {fontName}");
                 return null;
@@ -1882,17 +2900,15 @@ namespace TTFLoaderMono
         /// <returns>TMP_FontAsset 对象</returns>
         public TMP_FontAsset LoadTMPTTF(string fontName)
         {
-            string ttfPath = Path.Combine(fontsDirectory, fontName + ".ttf");
-            if (!File.Exists(ttfPath))
-                ttfPath = Path.Combine(fontsDirectory, fontName + ".TTF");
-
-            if (!File.Exists(ttfPath))
+            string ttfPath = FindFontFilePath(fontName);
+            if (ttfPath == null)
             {
                 Logger.LogError($"TTF file not found: {fontName}");
                 return null;
             }
 
             TMP_FontAsset createdTmpFont = null;
+            bool triedDynamicUI = false;
 
             try
             {
@@ -1914,6 +2930,7 @@ namespace TTFLoaderMono
 
                 // UI.Text 必须单独使用真正的 Dynamic Font。
                 // 不再把 fileFont 直接赋给 UI.Text，否则 BestFit / 动态字号 / 样式会报错。
+                triedDynamicUI = true;
                 dynamicFont = CreateDynamicUIFontFromTTF(ttfPath, fontName);
                 if (dynamicFont != null)
                 {
@@ -1980,8 +2997,11 @@ namespace TTFLoaderMono
             }
 
             // TMP 创建失败不影响已经独立创建好的 Dynamic UI.Text 字体。
-            if (dynamicFont == null)
+            // 若前面已经尝试过 CreateDynamicUIFontFromTTF（无论成功或返回 null），不再重复调用，
+            // 避免重复注册字体与重复打印跳过警告。
+            if (dynamicFont == null && !triedDynamicUI)
             {
+                triedDynamicUI = true;
                 try
                 {
                     dynamicFont = LoadTTF(fontName, true);
@@ -2549,6 +3569,89 @@ namespace TTFLoaderMono
             {
                 if (Instance != null)
                     Instance.ApplyFontToUIText(__instance);
+            }
+        }
+
+        /// <summary>
+        /// 拦截 UnityEngine.UI.Text.GetGenerationSettings，仅调整返回的 TextGenerationSettings 结构体副本，
+        /// 不修改组件本身属性：
+        /// 1) 保护开启 BestFit 的 UI.Text 在行高比偏小的字体（如 Arial 1.15x / JKG-M_3 1.00x）
+        ///    回退中文字体（如 Microsoft YaHei 1.32x）时不致撑破 UI 边框；
+        /// 2) 当启用自定义 UI.Text 动态字体时，防止固定字号文本框（如 ADVScene 对话框/角色名）被更大行高截断。
+        /// 注意：此方法会被高频调用，补丁内保持零分配、零日志。
+        /// </summary>
+        [HarmonyPatch(typeof(UnityEngine.UI.Text), "GetGenerationSettings", new Type[] { typeof(Vector2) })]
+        [HarmonyPriority(Priority.Last)]
+        private static class UITextGetGenerationSettingsPatch
+        {
+            private static void Postfix(UnityEngine.UI.Text __instance, Vector2 extents, ref TextGenerationSettings __result)
+            {
+                if (__instance == null || __result.font == null)
+                    return;
+
+                GameObject go = __instance.gameObject;
+                if (go != null)
+                {
+                    string goName = go.name;
+                    if (goName == "FallbackGlyphRun" || goName == "CustomFontRun")
+                        return;
+                    Transform parent = go.transform.parent;
+                    if (parent != null && parent.gameObject != null && parent.gameObject.name == "__TTFLoader_MixedFontRuns")
+                        return;
+                }
+
+                // 分支 1 — BestFit CJK 安全字号上限保护（无论 dynamicFont 是否为 null 均生效）。
+                if (__result.resizeTextForBestFit && extents.y > 0.5f && __result.font.dynamic)
+                {
+                    int fontPixelSize = __result.font.fontSize;
+                    int fontLineHeight = __result.font.lineHeight;
+                    float fontRatio = (fontPixelSize > 0 && fontLineHeight > 0)
+                        ? ((float)fontLineHeight / (float)fontPixelSize)
+                        : 1.0f;
+
+                    if (fontRatio < 1.38f)
+                    {
+                        int safeMax = Math.Max(__result.resizeTextMinSize, (int)Math.Floor(extents.y / 1.42f));
+                        if (safeMax < __result.resizeTextMaxSize)
+                        {
+                            __result.resizeTextMaxSize = safeMax;
+
+                            string textValue = __instance.text;
+                            if (extents.y <= 48f
+                                && (string.IsNullOrEmpty(textValue) || (textValue.IndexOf('\n') < 0 && textValue.IndexOf('\r') < 0)))
+                            {
+                                TextAnchor anchor = __result.textAnchor;
+                                if (anchor == TextAnchor.UpperLeft)
+                                    __result.textAnchor = TextAnchor.MiddleLeft;
+                                else if (anchor == TextAnchor.UpperCenter)
+                                    __result.textAnchor = TextAnchor.MiddleCenter;
+                                else if (anchor == TextAnchor.UpperRight)
+                                    __result.textAnchor = TextAnchor.MiddleRight;
+                            }
+                        }
+                    }
+                }
+
+                // 分支 2 — dynamicFont != null 时对非 BestFit 固定高度 UI.Text 的防裁切保护。
+                if (dynamicFont != null && __result.font == dynamicFont && !__result.resizeTextForBestFit && dynamicFontLineHeightRatio > 0f)
+                {
+                    Font origFont;
+                    if (originalUIFontByInstanceId.TryGetValue(__instance.GetInstanceID(), out origFont)
+                        && origFont != null && origFont.fontSize > 0 && origFont.lineHeight > 0)
+                    {
+                        float origRatio = (float)origFont.lineHeight / (float)origFont.fontSize;
+                        if (origRatio > 0.5f && dynamicFontLineHeightRatio > origRatio * 1.15f)
+                        {
+                            __result.lineSpacing *= (origRatio / dynamicFontLineHeightRatio);
+                            if (extents.y > 0.5f
+                                && __result.verticalOverflow == VerticalWrapMode.Truncate
+                                && __result.fontSize * dynamicFontLineHeightRatio > extents.y)
+                            {
+                                __result.fontSize = Math.Max(1, (int)Math.Floor(extents.y / dynamicFontLineHeightRatio));
+                            }
+                        }
+                    }
+                }
             }
         }
 
