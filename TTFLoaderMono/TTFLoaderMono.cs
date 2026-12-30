@@ -29,7 +29,7 @@ namespace TTFLoaderMono
     {
         public const string PLUGIN_GUID = "com.github.angel12538.kks.ttfloader";
         public const string PLUGIN_NAME = "TTF Font Loader (Mono)";
-        public const string PLUGIN_VERSION = "2.2.4";
+        public const string PLUGIN_VERSION = "2.2.5";
 
         private static string fontsDirectory;
         private static TTFLoaderPlugin Instance;
@@ -97,6 +97,10 @@ namespace TTFLoaderMono
         // TMP 支持 per-character fallback。这里记录已加入 dynamicTMPFont 的原始 TMP 字体，
         // 防止重复添加同一个 FontAsset。
         private static readonly HashSet<int> registeredTMPFallbackInstanceIds = new HashSet<int>();
+        // 缓存已完成 HStatus / HSceneResult 排版调整的静态 TMP 节点及上次百分比文本。
+        private static readonly HashSet<int> adjustedHStatusStaticIds = new HashSet<int>();
+        private static readonly Dictionary<int, string> lastHStatusPercentTextById = new Dictionary<int, string>();
+        private static readonly Dictionary<int, string> lastHStatusFormattedTextById = new Dictionary<int, string>();
         // 已知可被当前 dynamicTMPFont 渲染的字符，避免逐帧重复 HasCharacter 查询。
         private static readonly HashSet<char> knownPresentTMPChars = new HashSet<char>();
         // U+180E 的代理 Character 缓存：只缓存“对象”，绝不把代理写回 FontAsset 的任何 table。
@@ -470,6 +474,71 @@ namespace TTFLoaderMono
                 ascender = 0;
                 descender = 0;
                 lineGap = 0;
+                return false;
+            }
+        }
+
+        private static bool TryReadTTFOS2TypoMetrics(byte[] fontBytes, out int unitsPerEm, out int typoAscender, out int typoDescender, out int typoLineGap)
+        {
+            unitsPerEm = 0;
+            typoAscender = 0;
+            typoDescender = 0;
+            typoLineGap = 0;
+
+            try
+            {
+                if (fontBytes == null || fontBytes.Length < 12)
+                    return false;
+
+                uint sfntVersion = ReadUInt32BE(fontBytes, 0);
+                if (sfntVersion != 0x00010000u && sfntVersion != 0x74727565u && sfntVersion != 0x4F54544Fu)
+                    return false;
+
+                int numTables = ReadUInt16BE(fontBytes, 4);
+                if (numTables < 1 || numTables > 256)
+                    return false;
+                if (12L + (long)numTables * 16L > fontBytes.Length)
+                    return false;
+
+                bool foundHead = false;
+                bool foundOS2 = false;
+
+                for (int i = 0; i < numTables; i++)
+                {
+                    int p = 12 + i * 16;
+                    uint offset = ReadUInt32BE(fontBytes, p + 8);
+                    uint length = ReadUInt32BE(fontBytes, p + 12);
+
+                    if (fontBytes[p] == (byte)'h' && fontBytes[p + 1] == (byte)'e'
+                        && fontBytes[p + 2] == (byte)'a' && fontBytes[p + 3] == (byte)'d')
+                    {
+                        if (length >= 20u && (ulong)offset + 20UL <= (ulong)fontBytes.Length)
+                        {
+                            unitsPerEm = ReadUInt16BE(fontBytes, (int)offset + 18);
+                            foundHead = true;
+                        }
+                    }
+                    else if (fontBytes[p] == (byte)'O' && fontBytes[p + 1] == (byte)'S'
+                        && fontBytes[p + 2] == (byte)'/' && fontBytes[p + 3] == (byte)'2')
+                    {
+                        if (length >= 74u && (ulong)offset + 74UL <= (ulong)fontBytes.Length)
+                        {
+                            typoAscender = ReadInt16BE(fontBytes, (int)offset + 68);
+                            typoDescender = ReadInt16BE(fontBytes, (int)offset + 70);
+                            typoLineGap = ReadInt16BE(fontBytes, (int)offset + 72);
+                            foundOS2 = true;
+                        }
+                    }
+                }
+
+                return foundHead && foundOS2 && unitsPerEm > 0 && typoAscender > 0 && typoDescender < 0 && (typoAscender - typoDescender) > 0;
+            }
+            catch
+            {
+                unitsPerEm = 0;
+                typoAscender = 0;
+                typoDescender = 0;
+                typoLineGap = 0;
                 return false;
             }
         }
@@ -2053,9 +2122,10 @@ namespace TTFLoaderMono
                 bool hasOutline = origOutlineWidth > 0.001f && origOutlineColor.a > 0.01f;
 
                 string origName = originalMaterial.name ?? "null";
-                bool isTutorialOverlayOutline = hasOutline
-                    && origName.IndexOf("Tutorial_Outline", StringComparison.OrdinalIgnoreCase) >= 0;
-                if (!hasCustomFaceColor && !isTutorialOverlayOutline)
+                bool isPreservedWhiteFaceOutline = hasOutline
+                    && (origName.IndexOf("Tutorial_Outline", StringComparison.OrdinalIgnoreCase) >= 0
+                        || origName.IndexOf("HSceneResult_Outline_pink1", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (!hasCustomFaceColor && !isPreservedWhiteFaceOutline)
                 {
                     if (loggedTMPMaterialOriginalNames.Add(origName))
                     {
@@ -2655,7 +2725,202 @@ namespace TTFLoaderMono
                 }
             }
 
+            AdjustHStatusTMPLayoutIfNeeded(text, null);
             return true;
+        }
+
+        private static bool IsHStatusCategoryName(string name)
+        {
+            return name == "Mune"
+                || name == "Siri"
+                || name == "Nip"
+                || name == "Kokan"
+                || name == "Anal"
+                || name == "Houshi";
+        }
+
+        private void SyncHStatusPercentPair(TextMeshProUGUI numText, TextMeshProUGUI pctText, bool isOrb, string explicitDisplayText)
+        {
+            if (numText == null)
+                return;
+
+            EnsureCustomTMPCharacters("0123456789%");
+
+            int id = numText.GetInstanceID();
+            string displayText;
+            if (explicitDisplayText != null)
+            {
+                displayText = explicitDisplayText;
+                lastHStatusFormattedTextById[id] = displayText;
+            }
+            else if (!lastHStatusFormattedTextById.TryGetValue(id, out displayText) || displayText == null)
+            {
+                displayText = numText.text ?? string.Empty;
+            }
+
+            if (pctText != null && dynamicTMPFont != null && pctText.font != dynamicTMPFont)
+                ApplyFontToTMPText(pctText);
+
+            int numFontId = numText.font != null ? numText.font.GetInstanceID() : 0;
+            int pctFontId = (pctText != null && pctText.font != null) ? pctText.font.GetInstanceID() : 0;
+            string cacheKey = displayText + "|" + numFontId + "|" + pctFontId;
+            string prevKey;
+            bool hasPercent = displayText.IndexOf('%') >= 0;
+            bool pctExpectedActive = !hasPercent;
+            if (lastHStatusPercentTextById.TryGetValue(id, out prevKey)
+                && string.Equals(prevKey, cacheKey, StringComparison.Ordinal)
+                && (pctText == null || pctText.gameObject.activeSelf == pctExpectedActive))
+            {
+                return;
+            }
+
+            float centerX = isOrb ? -0.5f : -104f;
+            float centerY = isOrb ? -23.5f : 4f;
+            float numSize = isOrb ? 48f : 28f;
+            float pctSize = isOrb ? 34f : 22f;
+            float gap = isOrb ? 2f : 1.5f;
+            float pctYOffset = isOrb ? -4.5f : -2.0f;
+            float boxHeight = isOrb ? 64f : 36f;
+            Vector2 anchor = isOrb ? new Vector2(0.5f, 0.5f) : new Vector2(1f, 0.5f);
+            Vector2 pivot = new Vector2(0.5f, 0.5f);
+            string measureText = string.IsNullOrEmpty(displayText) ? "0" : displayText;
+
+            RectTransform numRt = numText.rectTransform;
+            numRt.anchorMin = anchor;
+            numRt.anchorMax = anchor;
+            numRt.pivot = pivot;
+            numText.margin = Vector4.zero;
+            numText.characterSpacing = 0f;
+            numText.alignment = TextAlignmentOptions.Center;
+            numText.fontSize = numSize;
+
+            if (hasPercent || pctText == null)
+            {
+                if (pctText != null && pctText.gameObject.activeSelf)
+                    pctText.gameObject.SetActive(false);
+
+                float onlyW = numText.GetPreferredValues(measureText).x;
+                numRt.sizeDelta = new Vector2(Mathf.Max(32f, onlyW + 8f), boxHeight);
+                numRt.anchoredPosition = new Vector2(centerX, centerY);
+            }
+            else
+            {
+                if (!pctText.gameObject.activeSelf)
+                    pctText.gameObject.SetActive(true);
+
+                RectTransform pctRt = pctText.rectTransform;
+                pctRt.anchorMin = anchor;
+                pctRt.anchorMax = anchor;
+                pctRt.pivot = pivot;
+                pctText.margin = Vector4.zero;
+                pctText.characterSpacing = 0f;
+                pctText.alignment = TextAlignmentOptions.Center;
+                pctText.fontSize = pctSize;
+
+                float numW = numText.GetPreferredValues(measureText).x;
+                string pctSample = string.IsNullOrEmpty(pctText.text) ? "%" : pctText.text;
+                float pctW = pctText.GetPreferredValues(pctSample).x;
+                float totalW = numW + gap + pctW;
+                float startX = centerX - totalW * 0.5f;
+
+                numRt.sizeDelta = new Vector2(Mathf.Max(16f, numW + 4f), boxHeight);
+                numRt.anchoredPosition = new Vector2(startX + numW * 0.5f, centerY);
+
+                pctRt.sizeDelta = new Vector2(Mathf.Max(12f, pctW + 4f), boxHeight);
+                pctRt.anchoredPosition = new Vector2(startX + numW + gap + pctW * 0.5f, centerY + pctYOffset);
+            }
+
+            lastHStatusPercentTextById[id] = cacheKey;
+        }
+
+        private void AdjustHStatusTMPLayoutIfNeeded(TMP_Text text, string explicitDisplayText = null)
+        {
+            if (!(text is TextMeshProUGUI ugui) || ugui.gameObject == null)
+                return;
+
+            string goName = ugui.gameObject.name;
+            if (goName != "Name" && goName != "Title" && goName != "val" && goName != "TextMeshPro Text")
+                return;
+
+            Transform parent = ugui.transform.parent;
+            if (parent == null)
+                return;
+
+            try
+            {
+                if (goName == "Name")
+                {
+                    if (!IsHStatusCategoryName(parent.name))
+                        return;
+                    Transform exp = parent.parent;
+                    if (exp == null || exp.name != "Exp")
+                        return;
+
+                    int id = ugui.GetInstanceID();
+                    if (!adjustedHStatusStaticIds.Add(id))
+                        return;
+
+                    ugui.fontSize = 26f;
+                    ugui.alignment = TextAlignmentOptions.Center;
+                    ugui.rectTransform.sizeDelta = new Vector2(200f, 36f);
+                    ugui.rectTransform.anchoredPosition = new Vector2(8f, 0f);
+                }
+                else if (goName == "Title")
+                {
+                    if (parent.name != "Exp" || parent.Find("Mune") == null)
+                        return;
+
+                    int id = ugui.GetInstanceID();
+                    if (!adjustedHStatusStaticIds.Add(id))
+                        return;
+
+                    ugui.fontSize = 31f;
+                    ugui.alignment = TextAlignmentOptions.Bottom;
+                    ugui.rectTransform.sizeDelta = new Vector2(220f, 50f);
+                }
+                else if (goName == "TextMeshPro Text")
+                {
+                    if (parent.name != "Cover")
+                        return;
+                    Transform gauge = parent.parent;
+                    Transform baseTf = gauge != null ? gauge.parent : null;
+                    Transform hexp = baseTf != null ? baseTf.parent : null;
+                    if (gauge == null || gauge.name != "Gauge"
+                        || baseTf == null || baseTf.name != "Base"
+                        || hexp == null || hexp.name != "Hexp")
+                        return;
+
+                    Transform pctTf = parent.Find("TextMeshPro Text (1)");
+                    TextMeshProUGUI pctText = pctTf != null ? pctTf.GetComponent<TextMeshProUGUI>() : null;
+                    SyncHStatusPercentPair(ugui, pctText, true, explicitDisplayText);
+                }
+                else if (goName == "val")
+                {
+                    if (!IsHStatusCategoryName(parent.name))
+                        return;
+                    Transform exp = parent.parent;
+                    if (exp == null || exp.name != "Exp")
+                        return;
+
+                    TextMeshProUGUI pctText = null;
+                    int childCount = parent.childCount;
+                    for (int i = 0; i < childCount; i++)
+                    {
+                        Transform child = parent.GetChild(i);
+                        if (child != null && child.name.StartsWith("val (", StringComparison.Ordinal))
+                        {
+                            pctText = child.GetComponent<TextMeshProUGUI>();
+                            if (pctText != null)
+                                break;
+                        }
+                    }
+                    SyncHStatusPercentPair(ugui, pctText, false, explicitDisplayText);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogDebug($"[TTFLoader {PLUGIN_VERSION}][HSTATUS LAYOUT] adjust failed (non-fatal): {ex.Message}");
+            }
         }
         private enum UITextApplyResult
         {
@@ -2737,6 +3002,9 @@ namespace TTFLoaderMono
             ClearCachedCustomTMPMaterials();
             loggedUnsupportedUICodePoints.Clear();
             registeredTMPFallbackInstanceIds.Clear();
+            adjustedHStatusStaticIds.Clear();
+            lastHStatusPercentTextById.Clear();
+            lastHStatusFormattedTextById.Clear();
             tmpU180EProxyCharacters.Clear();
             tmpU180EProxyLogCount = 0;
             loggedMissingTMPCodePoints.Clear();
@@ -2898,6 +3166,26 @@ namespace TTFLoaderMono
                 }
                 foreach (int key in staleTMPMaterialIds)
                     originalTMPMaterialByInstanceId.Remove(key);
+
+                adjustedHStatusStaticIds.RemoveWhere(key => !aliveTMPIds.Contains(key));
+
+                var staleHStatusPercentIds = new List<int>();
+                foreach (int key in lastHStatusPercentTextById.Keys)
+                {
+                    if (!aliveTMPIds.Contains(key))
+                        staleHStatusPercentIds.Add(key);
+                }
+                foreach (int key in staleHStatusPercentIds)
+                    lastHStatusPercentTextById.Remove(key);
+
+                var staleHStatusFormattedIds = new List<int>();
+                foreach (int key in lastHStatusFormattedTextById.Keys)
+                {
+                    if (!aliveTMPIds.Contains(key))
+                        staleHStatusFormattedIds.Add(key);
+                }
+                foreach (int key in staleHStatusFormattedIds)
+                    lastHStatusFormattedTextById.Remove(key);
             }
 
             if (logResults)
@@ -3025,9 +3313,9 @@ namespace TTFLoaderMono
 
         /// <summary>
         /// 规范 TMP FontAsset 的 m_FaceInfo，避免大 hhea 指标字体触发 Ellipsis/Truncate 提前中止。
-        /// 仅当 ascent/descent 跨度或 lineHeight 超过安全比例时才缩放，保留字体自身 ascent/descent 比例。
+        /// 优先读取字体 OS/2 表的 sTypoAscender/sTypoDescender 对齐原生基线；若无有效 OS/2 表则回退至 hhea 比例缩放。
         /// </summary>
-        private void NormalizeTMPFaceInfo(TMP_FontAsset tmpFont)
+        private void NormalizeTMPFaceInfo(TMP_FontAsset tmpFont, string ttfPath)
         {
             if (tmpFont == null)
                 return;
@@ -3056,19 +3344,61 @@ namespace TTFLoaderMono
             float origSpan = origAscent - origDescent;
 
             bool changed = false;
+            string source = "kept";
 
             if (origSpan > pt * MaxSafeSpanRatio)
             {
-                float spanScale = (pt * TargetSpanRatio) / origSpan;
-                fi.ascentLine = origAscent * spanScale;
-                fi.descentLine = origDescent * spanScale;
-                changed = true;
+                bool appliedOS2 = false;
+                if (!string.IsNullOrEmpty(ttfPath))
+                {
+                    try
+                    {
+                        byte[] fontBytes = File.ReadAllBytes(ttfPath);
+                        int upem, typoAsc, typoDesc, typoGap;
+                        if (TryReadTTFOS2TypoMetrics(fontBytes, out upem, out typoAsc, out typoDesc, out typoGap))
+                        {
+                            float ascRatio = (float)typoAsc / (float)upem;
+                            float descRatio = (float)typoDesc / (float)upem;
+                            float spanRatio = ascRatio - descRatio;
+                            if (spanRatio > MaxSafeSpanRatio)
+                            {
+                                float scale = TargetSpanRatio / spanRatio;
+                                ascRatio *= scale;
+                                descRatio *= scale;
+                                spanRatio = TargetSpanRatio;
+                            }
+                            if (spanRatio >= 0.80f && spanRatio <= MaxSafeSpanRatio)
+                            {
+                                fi.ascentLine = pt * ascRatio;
+                                fi.descentLine = pt * descRatio;
+                                appliedOS2 = true;
+                                changed = true;
+                                source = "OS/2";
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.LogDebug($"[TTFLoader {PLUGIN_VERSION}][TMP FACEINFO] OS/2 read failed (non-fatal): {ex.Message}");
+                    }
+                }
+
+                if (!appliedOS2)
+                {
+                    float spanScale = (pt * TargetSpanRatio) / origSpan;
+                    fi.ascentLine = origAscent * spanScale;
+                    fi.descentLine = origDescent * spanScale;
+                    changed = true;
+                    source = "hhea";
+                }
             }
 
             if (origLineHeight > pt * MaxSafeSpanRatio)
             {
                 fi.lineHeight = pt * TargetSpanRatio;
                 changed = true;
+                if (source == "kept")
+                    source = "hhea";
             }
 
             if (changed)
@@ -3085,6 +3415,7 @@ namespace TTFLoaderMono
 
                 Logger.LogInfo(
                     $"[TTFLoader {PLUGIN_VERSION}][TMP FACEINFO] normalized '{tmpFont.name}' " +
+                    $"source={source}, " +
                     $"pointSize={pt}, " +
                     $"ascent={origAscent}->{fi.ascentLine}, " +
                     $"descent={origDescent}->{fi.descentLine}, " +
@@ -3095,6 +3426,7 @@ namespace TTFLoaderMono
             {
                 Logger.LogInfo(
                     $"[TTFLoader {PLUGIN_VERSION}][TMP FACEINFO] kept '{tmpFont.name}' " +
+                    $"source={source}, " +
                     $"pointSize={pt}, " +
                     $"ascent={fi.ascentLine}, " +
                     $"descent={fi.descentLine}, " +
@@ -3171,7 +3503,7 @@ namespace TTFLoaderMono
 
                     // 规范 m_FaceInfo 的 ascent/descent/lineHeight，避免 Ellipsis/Truncate 在
                     // 大 hhea 指标字体下（如 Source Han / Noto CJK）提前以 ETX 中止行 0。
-                    NormalizeTMPFaceInfo(tmpFont);
+                    NormalizeTMPFaceInfo(tmpFont, ttfPath);
 
                     // 先放入最基础字符，确保运行时 FontAsset 的 atlas/material 完成初始化。
                     try
@@ -3941,6 +4273,43 @@ namespace TTFLoaderMono
                     // 字体已是自定义 TTF：仅把新翻译/新设置的字符提前加入 Atlas。
                     Instance.EnsureCustomTMPCharacters(__instance.text);
                 }
+
+                Instance.AdjustHStatusTMPLayoutIfNeeded(__instance, __instance.text);
+            }
+        }
+
+        /// <summary>
+        /// 拦截 TMP_Text.SetText(string, float)，在数字百分比刷新后按格式化后的实际文本同步居中布局。
+        /// </summary>
+        [HarmonyPatch(typeof(TMP_Text), "SetText", new Type[] { typeof(string), typeof(float) })]
+        [HarmonyPriority(Priority.Last)]
+        private static class TMPTextSetTextFloatPatch
+        {
+            private static void Postfix(TMP_Text __instance, string text, float arg0)
+            {
+                if (Instance == null || dynamicTMPFont == null || __instance == null || applyingTMPFont)
+                    return;
+                if (string.IsNullOrEmpty(text) || text.IndexOf("{0}", StringComparison.Ordinal) < 0)
+                    return;
+
+                string displayText;
+                if (string.Equals(text, "{0}", StringComparison.Ordinal))
+                    displayText = ((int)arg0).ToString();
+                else if (string.Equals(text, "{0}%", StringComparison.Ordinal))
+                    displayText = ((int)arg0).ToString() + "%";
+                else
+                {
+                    try
+                    {
+                        displayText = string.Format(System.Globalization.CultureInfo.InvariantCulture, text, arg0);
+                    }
+                    catch
+                    {
+                        displayText = ((int)arg0).ToString();
+                    }
+                }
+
+                Instance.AdjustHStatusTMPLayoutIfNeeded(__instance, displayText);
             }
         }
     }

@@ -65,7 +65,8 @@ KoikatsuSunshine/
 ### 1. TextMesh Pro（TMP）渲染与紧凑 UI 适配
 
 - **动态 FontAsset 与选择性材质克隆**：基于 `TMP_FontAsset.CreateFontAsset` 创建动态 SDF 字体资源（`4096×4096` Atlas、`sampling=32`、`padding=4`），以自定义字体材质为母版；常规白色字面材质（主菜单、侧边栏与横幅等）统一复用无描边清洁母版，避免原生描边侵蚀细笔画或引发 `StencilMaterial` 缓存漂移；仅对带自定义彩色 `_FaceColor` 的立体字与带描边的教程插图配文材质（名称含 `Tutorial_Outline`）按原材质 ID 缓存克隆并迁移颜色与安全外扩描边参数（保持 `safeFaceDilate >= safeOutlineWidth + 0.03f`，防止描边向内吃空笔画），在插件卸载时统一销毁回收。
-- **垂直度量规范化**：当外部 TTF 的 `(ascentLine - descentLine)` 或 `lineHeight` 超过 `1.05 × pointSize` 时，按原字体的上下比例规范至 `1.00 × pointSize`，与 KKS 原生字体（如 `JKG-M_3`）的垂直度量保持一致，确保固定高度的 `Ellipsis` / `Truncate` 文本正常排版且不触发垂直溢出。
+- **垂直度量规范化**：当外部 TTF 的 `(ascentLine - descentLine)` 或 `lineHeight` 超过 `1.05 × pointSize` 时，优先读取字体 `OS/2` 表的 `sTypoAscender` / `sTypoDescender` 度量对齐 KKS 原生字体（如 `JKG-M_3`）基线，若无有效 `OS/2` 表则回退至 `hhea` 比例缩放至 `1.00 × pointSize`，校正全游戏 TMP 垂直居中基线并防止 `Ellipsis` / `Truncate` 垂直溢出。
+- **状态与 H 结算弹窗排版适配**：自动微调 `HStatus` / `HSceneResult` 的标签字号与标题宽度，并将圆球及进度条的百分比数字与 `%` 符号动态对称居中排布，兼容 `0%`、`17%`、`100%` 及 `SetText(string, float)` 实时刷新。
 - **Mask / Stencil 同步**：字体或材质变更时同步刷新 `RecalculateClipping()`、`RecalculateMasking()`、`SetMaterialDirty()` 及子级 `TMP_SubMeshUI`，兼容嵌套 `ScrollMask` 裁剪。
 
 ### 2. XUnity.AutoTranslator 协同
