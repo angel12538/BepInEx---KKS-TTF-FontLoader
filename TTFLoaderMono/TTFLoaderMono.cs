@@ -29,7 +29,7 @@ namespace TTFLoaderMono
     {
         public const string PLUGIN_GUID = "com.github.angel12538.kks.ttfloader";
         public const string PLUGIN_NAME = "TTF Font Loader (Mono)";
-        public const string PLUGIN_VERSION = "2.2.3";
+        public const string PLUGIN_VERSION = "2.2.4";
 
         private static string fontsDirectory;
         private static TTFLoaderPlugin Instance;
@@ -86,6 +86,10 @@ namespace TTFLoaderMono
         // 因此必须记住每个 Text 原来的字体：当自定义 TTF 缺少某个 glyph 时，
         // 让该 Text 整体回退到原游戏字体，避免显示 tofu 方框。
         private static readonly Dictionary<int, Font> originalUIFontByInstanceId = new Dictionary<int, Font>();
+        // 记录观测到的游戏原生 UI.Text 字体及其行高比（优先非 Arial 游戏字体），
+        // 供运行时 Object.Instantiate 克隆自已替换字体的 UI.Text（如存档确认弹窗）回退使用。
+        private static Font fallbackOriginalUIFont;
+        private static float fallbackOriginalUIFontRatio;
         private static readonly HashSet<int> loggedUnsupportedUICodePoints = new HashSet<int>();
         // 已知可被当前 dynamicFont 渲染的字符，避免逐帧重复 HasCharacter 查询。
         private static readonly HashSet<char> knownPresentUIChars = new HashSet<char>();
@@ -2373,6 +2377,54 @@ namespace TTFLoaderMono
 
         // ========== 核心应用方法（供补丁调用） ==========
 
+        private static void RecordFallbackOriginalUIFont(Font originalFont)
+        {
+            if (originalFont == null || originalFont == dynamicFont)
+                return;
+            if (originalFont.fontSize <= 0 || originalFont.lineHeight <= 0)
+                return;
+
+            float ratio = (float)originalFont.lineHeight / (float)originalFont.fontSize;
+            if (ratio <= 0.5f || ratio >= 2.0f)
+                return;
+
+            bool isNewArial = string.Equals(originalFont.name, "Arial", StringComparison.OrdinalIgnoreCase);
+            bool isFallbackArial = fallbackOriginalUIFont != null
+                && string.Equals(fallbackOriginalUIFont.name, "Arial", StringComparison.OrdinalIgnoreCase);
+
+            if (fallbackOriginalUIFont == null || (isFallbackArial && !isNewArial))
+            {
+                fallbackOriginalUIFont = originalFont;
+                fallbackOriginalUIFontRatio = ratio;
+            }
+        }
+
+        private static bool CleanupOrphanedClonedMixedOverlay(UnityEngine.UI.Text text)
+        {
+            if (text == null || text.transform.childCount == 0)
+                return false;
+
+            Transform orphan = text.transform.Find("__TTFLoader_MixedFontRuns");
+            if (orphan == null)
+                return false;
+
+            if (text.color.a <= 0.001f)
+            {
+                var childTexts = orphan.GetComponentsInChildren<UnityEngine.UI.Text>(true);
+                for (int i = 0; i < childTexts.Length; i++)
+                {
+                    if (childTexts[i] != null && childTexts[i].color.a > 0.001f)
+                    {
+                        text.color = childTexts[i].color;
+                        break;
+                    }
+                }
+            }
+
+            UnityEngine.Object.Destroy(orphan.gameObject);
+            return true;
+        }
+
         /// <summary>
         /// 对单个 UnityEngine.UI.Text 应用自定义字体（批量扫描与 OnEnable 补丁共用同一套逻辑）。
         /// </summary>
@@ -2391,9 +2443,11 @@ namespace TTFLoaderMono
 
             int id = text.GetInstanceID();
 
+            bool hadTrackedMixedState = false;
             MixedUITextState existingState;
             if (mixedUIStates.TryGetValue(id, out existingState))
             {
+                hadTrackedMixedState = true;
                 // 混合字体 overlay 已存在：仅当源文本、字体归属与文本内容均未变化时保持稳定。
                 if (existingState != null
                     && existingState.Source != null
@@ -2407,9 +2461,11 @@ namespace TTFLoaderMono
                 DestroyMixedUIState(id, true);
             }
 
+            bool cleanedOrphanOverlay = !hadTrackedMixedState && CleanupOrphanedClonedMixedOverlay(text);
+
             // 已应用自定义字体：先用零分配快速路径确认所有字符都受支持，
             // 全部支持时直接返回，避免逐帧重复 CanDynamicUIFontRender。
-            if (text.font == dynamicFont)
+            if (!cleanedOrphanOverlay && text.font == dynamicFont)
             {
                 string current = text.text;
                 if (string.IsNullOrEmpty(current))
@@ -2447,6 +2503,8 @@ namespace TTFLoaderMono
                 originalFont = text.font != dynamicFont ? text.font : null;
                 originalUIFontByInstanceId[id] = originalFont;
             }
+            if (originalFont != null)
+                RecordFallbackOriginalUIFont(originalFont);
 
             List<int> unsupported;
             if (CanDynamicUIFontRender(text, out unsupported))
@@ -2457,8 +2515,12 @@ namespace TTFLoaderMono
                 return UITextApplyResult.CustomFont;
             }
 
+            Font fallbackFont = originalFont != null ? originalFont : fallbackOriginalUIFont;
+            if (fallbackFont == dynamicFont)
+                fallbackFont = null;
+
             // 1) 最优先：如果原字体能表示为 OS 动态字体名，交给 Unity 自己逐 glyph fallback。
-            Font composite = TryGetCompositeDynamicUIFont(originalFont);
+            Font composite = TryGetCompositeDynamicUIFont(fallbackFont);
             if (composite != null)
             {
                 RestoreSourceFromMixedIfNeeded(text);
@@ -2469,14 +2531,14 @@ namespace TTFLoaderMono
 
             // 2) 原字体是游戏内嵌字体时，单行普通文本拆成多个可视 run：
             //    正文 run 使用自定义字体，仅缺失 glyph run 使用原字体。
-            if (TryApplyMixedUIFontRuns(text, originalFont, unsupported))
+            if (TryApplyMixedUIFontRuns(text, fallbackFont, unsupported))
                 return UITextApplyResult.MixedFallback;
 
             // 3) 多行 / 富文本 / 无法安全拆分时，保留原字体作为最终兜底。
             RestoreSourceFromMixedIfNeeded(text);
             LogUnsupportedUICodePoints(unsupported);
-            if (originalFont != null && text.font != originalFont)
-                SetUIFontWithoutReentry(text, originalFont);
+            if (fallbackFont != null && text.font != fallbackFont)
+                SetUIFontWithoutReentry(text, fallbackFont);
             return UITextApplyResult.WholeFallback;
         }
 
@@ -2686,6 +2748,8 @@ namespace TTFLoaderMono
             knownPresentUIChars.Clear();
             knownPresentTMPChars.Clear();
             dynamicFontLineHeightRatio = 0f;
+            fallbackOriginalUIFont = null;
+            fallbackOriginalUIFontRatio = 0f;
             loggedUISkippedDynamicFontWarning = false;
 
             if (dynamicFontIsEmbedded && dynamicFont != null)
@@ -3779,22 +3843,30 @@ namespace TTFLoaderMono
                 }
 
                 // 分支 2 — dynamicFont != null 时对非 BestFit 固定高度 UI.Text 的防裁切保护。
+                // 运行时 Object.Instantiate 克隆自已替换字体的 UI.Text 不在 originalUIFontByInstanceId 中，
+                // 回退使用已观测到的游戏原生行高比（默认 1.0），避免存档确认弹窗等克隆文本框被截断空白。
                 if (dynamicFont != null && __result.font == dynamicFont && !__result.resizeTextForBestFit && dynamicFontLineHeightRatio > 0f)
                 {
+                    float origRatio;
                     Font origFont;
                     if (originalUIFontByInstanceId.TryGetValue(__instance.GetInstanceID(), out origFont)
                         && origFont != null && origFont.fontSize > 0 && origFont.lineHeight > 0)
                     {
-                        float origRatio = (float)origFont.lineHeight / (float)origFont.fontSize;
-                        if (origRatio > 0.5f && dynamicFontLineHeightRatio > origRatio * 1.15f)
+                        origRatio = (float)origFont.lineHeight / (float)origFont.fontSize;
+                    }
+                    else
+                    {
+                        origRatio = fallbackOriginalUIFontRatio > 0.5f ? fallbackOriginalUIFontRatio : 1.0f;
+                    }
+
+                    if (origRatio > 0.5f && dynamicFontLineHeightRatio > origRatio * 1.15f)
+                    {
+                        __result.lineSpacing *= (origRatio / dynamicFontLineHeightRatio);
+                        if (extents.y > 0.5f
+                            && __result.verticalOverflow == VerticalWrapMode.Truncate
+                            && __result.fontSize * dynamicFontLineHeightRatio > extents.y)
                         {
-                            __result.lineSpacing *= (origRatio / dynamicFontLineHeightRatio);
-                            if (extents.y > 0.5f
-                                && __result.verticalOverflow == VerticalWrapMode.Truncate
-                                && __result.fontSize * dynamicFontLineHeightRatio > extents.y)
-                            {
-                                __result.fontSize = Math.Max(1, (int)Math.Floor(extents.y / dynamicFontLineHeightRatio));
-                            }
+                            __result.fontSize = Math.Max(1, (int)Math.Floor(extents.y / dynamicFontLineHeightRatio));
                         }
                     }
                 }

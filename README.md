@@ -15,7 +15,7 @@
 - **CJK 动态 Atlas 优化**：针对中日韩大字符集配置 `4096×4096` 运行时动态 SDF Atlas，并自动将游戏原生 TMP 字体注册为逐字 Fallback，尽量避免缺字方框。
 - **TMP 彩色立体字与教程描边精细适配**：常规白色字面材质（主菜单、侧边栏、横幅等）统一复用无描边清洁母版，同时为彩色 `_FaceColor` 立体字及教程插图配文（`Tutorial_Outline*`）按需克隆材质并应用外扩安全描边，消除多层立体字叠影并保证亮底可读性。
 - **紧凑 UI 垂直度量规范化**：自动检测并规范外部 TTF/OTF 过高的 `hhea` 垂直度量（`ascentLine` / `descentLine` / `lineHeight`），防止在固定高度的 `Ellipsis` / `Truncate` 文本框中发生垂直溢出截断。
-- **UI.Text BestFit 与固定高度防越界保护**：通过非侵入式 `GetGenerationSettings` 补丁，为低行高比字体（如 `Arial` / `JKG-M_3`）的 `BestFit` 文本框提供 CJK 安全字号上限与紧凑单行垂直居中保护，并为高行高比自定义字体的非 `BestFit` 固定高度文本框提供行距缩放与 `Truncate` 防裁切保护。
+- **UI.Text BestFit 与固定高度防越界保护**：通过非侵入式 `GetGenerationSettings` 补丁，为低行高比字体（如 `Arial` / `JKG-M_3`）的 `BestFit` 文本框提供 CJK 安全字号上限与紧凑单行垂直居中保护，并为高行高比自定义字体的非 `BestFit` 固定高度文本框（含运行时 `Object.Instantiate` 克隆的弹窗 `UI.Text`）提供行距缩放、`Truncate` 防裁切与缺字回退保护。
 - **遮罩与裁剪同步**：字体或材质切换后自动同步 `Mask` / `Stencil` / `Clipping` 状态及 `TMP_SubMeshUI` 子网格，保证 `ScrollMask` / `Viewport` 内文字正常裁剪与滚屏。
 - **XUnity.AutoTranslator 深度兼容**：支持动态翻译文本的实时字形补充，绝不改写 `TMP_Text.text`，并通过零宽代理与网格过滤避免末尾 `U+180E` 追踪标记显示为方框。
 - **UI.Text 混合回退**：对 `UnityEngine.UI.Text` 使用独立动态字体，遇到缺失字形时优先采用单行混合 Run 或整段回退至原游戏字体，保留正文自定义字体效果。
@@ -86,7 +86,7 @@ XUnity.AutoTranslator 翻译文本（保留 U+180E）
 
 - **内存封装动态字体（免装系统字体）**：插件会纯托管解析外部单字体 `.ttf` / `.otf` 的 OpenType `head` / `hhea` 垂直度量与 `name` 家族名，在内存中按 Unity `2019.4` 格式封装无压缩 `UnityFS` 动态字体 AssetBundle（`m_ConvertCase = -2`），通过反射调用 `AssetBundle.LoadFromMemory` 加载出真正的动态 `Font` 并立即 `Unload(false)` 释放临时缓冲，无需向 `C:\Windows\Fonts` 安装字体即可支持 `BestFit` 与动态字号。
 - **OS 字体严格门禁回退**：仅当内嵌封装不可用（例如多字体打包的 `.ttc` 集合）时，才回退至系统字体路径；且只允许把真实存在于 `Font.GetOSInstalledFontNames()` 中的原始名称传给 `CreateDynamicFontFromOSFont`，避免 Unity 2019 静默返回 `Arial` 幽灵回退字体（无匹配时自动清理临时注册并跳过替换）。
-- **非侵入式防越界 / 防裁切保护**：通过 `UnityEngine.UI.Text.GetGenerationSettings(Vector2)` 后置补丁（零堆分配、零日志、仅修改返回的 `TextGenerationSettings` 结构体副本，不改动组件属性），在 `BestFit` 遇低行高比字体（`lineHeight / fontSize < 1.38×`）时收紧 `resizeTextMaxSize` 并将紧凑单行框的 `Upper*` 锚点修正为 `Middle*`；在使用高行高比自定义动态字体的非 `BestFit` 固定高度文本框中，按原字体行高比缩放 `lineSpacing` 并在 `Truncate` 溢出时下调 `fontSize`。
+- **非侵入式防越界 / 防裁切保护**：通过 `UnityEngine.UI.Text.GetGenerationSettings(Vector2)` 后置补丁（零堆分配、零日志、仅修改返回的 `TextGenerationSettings` 结构体副本，不改动组件属性），在 `BestFit` 遇低行高比字体（`lineHeight / fontSize < 1.38×`）时收紧 `resizeTextMaxSize` 并将紧凑单行框的 `Upper*` 锚点修正为 `Middle*`；在使用高行高比自定义动态字体的非 `BestFit` 固定高度文本框中，按原字体行高比缩放 `lineSpacing` 并在 `Truncate` 溢出时下调 `fontSize`；对于运行时 `Object.Instantiate` 克隆自已替换字体的 `UI.Text`（如存档覆盖确认弹窗），同样自动沿用已观测到的游戏原生字体与行高比（默认 `1.0`）执行防裁切与缺字回退，并清理克隆残留的孤儿混合 Run 覆盖层。
 - **缺字回退**：内嵌字体遇到缺失字形时跳过系统复合字体链，自动走单行混合 Run 渲染或整段回退至原游戏字体，避免出现缺字方框。
 
 ---
